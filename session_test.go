@@ -188,6 +188,7 @@ func TestDeletedUserIsOutAtOnce(t *testing.T) {
 func TestDemotedAdminIsForbiddenAtOnce(t *testing.T) {
 	env := newTestAuth(t, nil)
 	id := env.AddUser("boss", foxauth.RoleAdmin)
+	env.AddUser("deputy", foxauth.RoleAdmin) // the last admin cannot be demoted
 	env.Login(id)
 	if status, _ := env.Get("/admin"); status != http.StatusOK {
 		t.Fatalf("admin: %d", status)

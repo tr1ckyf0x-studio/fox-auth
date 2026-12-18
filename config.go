@@ -64,6 +64,8 @@ type Auth struct {
 	byAccount, byAddress *limiter
 	// byInvite limits guesses at invite tokens per address, on /register and /invite/check.
 	byInvite *limiter
+	// byReset limits guesses at password reset tokens per address.
+	byReset *limiter
 	// verify is verifyPassword; tests replace it to count password checks.
 	verify func(hash, password string) (ok, outdated bool, err error)
 	// hash is hashPassword; tests replace it to count hashes.
@@ -92,6 +94,7 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byAccount: newLimiter(cfg.Now, maxAccountAttempts, attemptWindow),
 		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byInvite:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
+		byReset:   newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		verify:    verifyPassword,
 		hash:      hashPassword,
 	}

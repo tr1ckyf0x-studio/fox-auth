@@ -57,6 +57,8 @@ func (a *Auth) registerRoutes() {
 	a.public("POST /logout", a.handleLogout)
 	a.registerRegistrationRoutes()
 	a.registerInviteRoutes()
+	a.registerAccountRoutes()
+	a.registerAdminRoutes()
 }
 
 // dispatch hands the request to the mux, but answers in JSON where the mux would answer
@@ -338,6 +340,12 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Cleared even for a visitor: a stale cookie has no use.
+	a.clearCookie(w)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Auth) clearCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     a.cookieName(),
 		Path:     "/",
@@ -346,6 +354,4 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Secure:   a.secureCookie(),
 		SameSite: http.SameSiteLaxMode,
 	})
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusNoContent)
 }

@@ -113,9 +113,12 @@ func (s *Store) DeleteSessionsExcept(ctx context.Context, userID, keepID string)
 	return nil
 }
 
+// DeleteExpired removes expired sessions and tokens.
 func (s *Store) DeleteExpired(ctx context.Context, now time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at <= ?`, now.Unix()); err != nil {
-		return fmt.Errorf("foxauth/sqlite: delete expired sessions: %w", err)
+	for _, table := range []string{"auth_sessions", "auth_tokens"} {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE expires_at <= ?`, now.Unix()); err != nil {
+			return fmt.Errorf("foxauth/sqlite: delete expired from %s: %w", table, err)
+		}
 	}
 	return nil
 }

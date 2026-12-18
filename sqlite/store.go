@@ -196,13 +196,26 @@ func (s *Store) PasswordHash(ctx context.Context, userID string) (string, error)
 	return hash, nil
 }
 
-func (s *Store) SetPasswordHash(ctx context.Context, userID, hash string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET password_hash = ? WHERE id = ?`, hash, userID)
+// ChangePassword writes first (the update), so the transaction holds the write lock from its
+// start and needs no immediate mode from the service's DSN.
+func (s *Store) ChangePassword(ctx context.Context, userID, hash, keepSessionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: change password: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET password_hash = ? WHERE id = ?`, hash, userID)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: set password hash: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return foxauth.ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?`, userID, keepSessionID); err != nil {
+		return fmt.Errorf("foxauth/sqlite: end sessions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("foxauth/sqlite: change password: %w", err)
 	}
 	return nil
 }
@@ -238,8 +251,14 @@ func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 	return users, nil
 }
 
-// DeleteUser removes the sessions itself, in the same transaction: the service's DSN may
-// have foreign keys off, and then the cascade would never run.
+// lastAdminGuard is true for a user who is an admin and the only one. It sits inside the
+// statement that changes the user, so the check and the change cannot be split by another
+// writer, whatever transaction mode the service's DSN uses.
+const lastAdminGuard = `(role = 'admin' AND (SELECT COUNT(*) FROM auth_users WHERE role = 'admin') <= 1)`
+
+// DeleteUser removes the sessions and tokens itself, in the same transaction: the service's DSN
+// may have foreign keys off, and then the cascade would never run. Those deletes come first, so
+// the transaction takes the write lock at once; a refused delete rolls them back.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -249,12 +268,15 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, id); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user's sessions: %w", err)
 	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM auth_users WHERE id = ?`, id)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, id); err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user's tokens: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM auth_users WHERE id = ? AND NOT `+lastAdminGuard, id)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return foxauth.ErrNotFound
+		return whyNotChanged(ctx, tx, id)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
@@ -262,10 +284,38 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	return nil
 }
 
+// whyNotChanged tells a user who is not there from one the last-admin guard held back.
+func whyNotChanged(ctx context.Context, q queryer, id string) error {
+	var exists bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM auth_users WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("foxauth/sqlite: find user: %w", err)
+	}
+	if exists {
+		return foxauth.ErrLastAdmin
+	}
+	return foxauth.ErrNotFound
+}
+
 func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(role), userID)
+	// Only a change away from admin can empty the admin list.
+	guard := ``
+	if role != foxauth.RoleAdmin {
+		guard = ` AND NOT ` + lastAdminGuard
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`+guard, string(role), userID)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: set role: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return whyNotChanged(ctx, s.db, userID)
+	}
+	return nil
+}
+
+func (s *Store) SyncRole(ctx context.Context, userID string, role foxauth.Role) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(role), userID)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: sync role: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return foxauth.ErrNotFound

@@ -152,12 +152,7 @@ func (a *Auth) newRegistrant(w http.ResponseWriter, username, email, displayName
 			}
 		}
 	}
-	switch checkPolicy(password) {
-	case ErrPasswordTooShort:
-		writeError(w, http.StatusBadRequest, "password_too_short")
-		return NewUser{}, false
-	case ErrPasswordTooLong:
-		writeError(w, http.StatusBadRequest, "password_too_long")
+	if !policyOK(w, password) {
 		return NewUser{}, false
 	}
 	if u.DisplayName, err = cleanDisplayName(displayName); err != nil {
@@ -176,4 +171,17 @@ func cleanDisplayName(s string) (string, error) {
 		return "", errDisplayName
 	}
 	return s, nil
+}
+
+// policyOK checks the password rules. When the password breaks them it has answered 400.
+func policyOK(w http.ResponseWriter, password string) bool {
+	switch checkPolicy(password) {
+	case ErrPasswordTooShort:
+		writeError(w, http.StatusBadRequest, "password_too_short")
+		return false
+	case ErrPasswordTooLong:
+		writeError(w, http.StatusBadRequest, "password_too_long")
+		return false
+	}
+	return true
 }

@@ -50,4 +50,15 @@ var migrations = []string{
 		expires_at INTEGER NOT NULL,
 		used_at    INTEGER NOT NULL DEFAULT 0
 	);`,
+	// 4: one-time tokens (password reset, email confirmation, sign-in state).
+	// user_id is empty for sign-in state, which belongs to nobody yet, so it has no foreign key.
+	`CREATE TABLE auth_tokens (
+		token_hash BLOB PRIMARY KEY,
+		kind       TEXT NOT NULL,
+		user_id    TEXT NOT NULL DEFAULT '',
+		data       BLOB,
+		expires_at INTEGER NOT NULL
+	);
+	CREATE INDEX auth_tokens_user ON auth_tokens (user_id, kind);
+	CREATE INDEX auth_tokens_expires ON auth_tokens (expires_at);`,
 }

@@ -12,6 +12,11 @@ var (
 	// ErrUsed means a one-time secret cannot be spent: it was spent before, has expired or is unknown.
 	ErrUsed = errors.New("foxauth: already used")
 
+	// ErrLastAdmin means the change would leave the service without an admin.
+	ErrLastAdmin = errors.New("foxauth: that is the last admin")
+	// ErrNoPassword means the account has no password, so there is nothing to reset.
+	ErrNoPassword = errors.New("foxauth: account has no password")
+
 	// ErrOnRegister wraps what the service's OnRegister hook returned, so that an error of the
 	// hook is never taken for the store's own answer, whatever it wraps.
 	ErrOnRegister = errors.New("foxauth: OnRegister failed")
@@ -35,15 +40,31 @@ type Store interface {
 	UserByEmail(ctx context.Context, email string) (User, error)
 	// PasswordHash is empty for an account without a password.
 	PasswordHash(ctx context.Context, userID string) (string, error)
-	// SetPasswordHash replaces the hash of an existing user; an unknown id is ErrNotFound.
-	SetPasswordHash(ctx context.Context, userID, hash string) error
+	// ChangePassword replaces the hash and ends the user's sessions except keepSessionID, in one
+	// transaction: a new password that left an old session alive would be half a change. An empty
+	// keepSessionID ends them all. An unknown id is ErrNotFound.
+	ChangePassword(ctx context.Context, userID, hash, keepSessionID string) error
 	// ReplacePasswordHash swaps old for new only while the user still has old, so a password
 	// changed meanwhile is not undone. ErrNotFound means the hash is no longer old (or no such user).
 	ReplacePasswordHash(ctx context.Context, userID, old, new string) error
 	Users(ctx context.Context) ([]User, error)
+	// DeleteUser also removes the user's sessions and tokens. The last admin is ErrLastAdmin.
 	DeleteUser(ctx context.Context, id string) error
 	CountAdmins(ctx context.Context) (int, error)
+	// SetRole refuses to demote the last admin (ErrLastAdmin). The check and the change are one
+	// atomic step, so two admins demoting each other leave one.
 	SetRole(ctx context.Context, userID string, role Role) error
+	// SyncRole sets the role without the last-admin check. It is for roles that an identity
+	// provider decides: the provider's word wins, even if it leaves no admin.
+	SyncRole(ctx context.Context, userID string, role Role) error
+
+	// CreateToken stores a one-time secret of the given kind under its SHA-256. A non-empty userID
+	// first removes that user's older tokens of the same kind, so only the newest link works;
+	// an empty userID (kind flow) removes nothing.
+	CreateToken(ctx context.Context, kind string, hash []byte, userID string, data []byte, expires time.Time) error
+	// TakeToken spends a token. It is one DELETE ... RETURNING, so two simultaneous uses cannot
+	// both win. A token that is unknown, spent or expired at now is ErrUsed.
+	TakeToken(ctx context.Context, kind string, hash []byte, now time.Time) (userID string, data []byte, err error)
 
 	// CreateSession stores s for userID under the SHA-256 of its token.
 	CreateSession(ctx context.Context, userID string, s Session, tokenHash []byte) error

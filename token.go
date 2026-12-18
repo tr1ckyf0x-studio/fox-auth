@@ -6,6 +6,13 @@ import (
 	"encoding/base64"
 )
 
+// Kinds of one-time tokens in the store.
+const (
+	tokenReset   = "reset"   // password reset link
+	tokenConfirm = "confirm" // email confirmation
+	tokenFlow    = "flow"    // state of a sign-in that is under way (OIDC, passkey)
+)
+
 // Ids are 16 random bytes and secrets 32, both base64url without padding.
 const (
 	idBytes     = 16

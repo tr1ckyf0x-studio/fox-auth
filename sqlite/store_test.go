@@ -77,8 +77,8 @@ func TestMigrationsLeaveUserVersionAlone(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA user_version"); got != 7 {
 		t.Fatalf("user_version = %d, want 7", got)
 	}
-	if got := queryInt(t, db, "SELECT MAX(version) FROM auth_schema"); got != 3 {
-		t.Fatalf("auth_schema version = %d, want 3", got)
+	if got := queryInt(t, db, "SELECT MAX(version) FROM auth_schema"); got != 4 {
+		t.Fatalf("auth_schema version = %d, want 4", got)
 	}
 }
 
@@ -251,23 +251,6 @@ func TestConcurrentSameUsernameWithoutImmediateTx(t *testing.T) {
 	}
 	if created != 1 {
 		t.Errorf("%d creations succeeded, want exactly 1", created)
-	}
-}
-
-func TestSetPasswordHash(t *testing.T) {
-	s := newStore(t)
-	ctx := t.Context()
-	if _, err := s.CreateUser(ctx, newUser("u1", "fox", "")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetPasswordHash(ctx, "u1", "new"); err != nil {
-		t.Fatal(err)
-	}
-	if h, err := s.PasswordHash(ctx, "u1"); err != nil || h != "new" {
-		t.Errorf("PasswordHash = %q, %v", h, err)
-	}
-	if err := s.SetPasswordHash(ctx, "nobody", "x"); !errors.Is(err, foxauth.ErrNotFound) {
-		t.Errorf("unknown user: %v", err)
 	}
 }
 
