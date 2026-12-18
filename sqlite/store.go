@@ -115,18 +115,28 @@ func (s *Store) userWhere(ctx context.Context, where string, arg any) (foxauth.U
 	return u, err
 }
 
+// queryer is what *sql.DB and *sql.Tx share, so one piece of code serves both.
+type queryer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // CreateUser inserts first and only then asks why it failed: this package knows no
 // driver, so it cannot read the driver's error, but a failed insert followed by
 // finding the username or email in the table means that value was taken. That holds
 // whatever transaction mode the service's DSN uses.
 func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User, error) {
-	_, err := s.db.ExecContext(ctx,
+	return insertUser(ctx, s.db, n)
+}
+
+func insertUser(ctx context.Context, q queryer, n foxauth.NewUser) (foxauth.User, error) {
+	_, err := q.ExecContext(ctx,
 		`INSERT INTO auth_users (id, username, email, display_name, email_confirmed, password_hash, role, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.ID, n.Username, n.Email, n.DisplayName, n.EmailConfirmed, n.PasswordHash, string(n.Role), n.CreatedAt.Unix())
 	if err != nil {
-		if s.valueTaken(ctx, n) {
-			return foxauth.User{}, foxauth.ErrTaken
+		if taken := whichTaken(ctx, q, n); taken != nil {
+			return foxauth.User{}, taken
 		}
 		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: insert user: %w", err)
 	}
@@ -137,19 +147,23 @@ func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User
 	return u, nil
 }
 
-// valueTaken reports whether another account already holds the new user's username or email.
-func (s *Store) valueTaken(ctx context.Context, n foxauth.NewUser) bool {
-	for _, c := range []struct{ column, value string }{{"username", n.Username}, {"email", n.Email}} {
+// whichTaken says which of the new user's username and email another account already holds
+// (the username first), or nil when neither.
+func whichTaken(ctx context.Context, q queryer, n foxauth.NewUser) error {
+	for _, c := range []struct {
+		column, value string
+		err           error
+	}{{"username", n.Username, foxauth.ErrUsernameTaken}, {"email", n.Email, foxauth.ErrEmailTaken}} {
 		if c.value == "" {
 			continue
 		}
 		var taken bool
 		query := `SELECT EXISTS (SELECT 1 FROM auth_users WHERE ` + c.column + ` = ?)`
-		if err := s.db.QueryRowContext(ctx, query, c.value).Scan(&taken); err == nil && taken {
-			return true
+		if err := q.QueryRowContext(ctx, query, c.value).Scan(&taken); err == nil && taken {
+			return c.err
 		}
 	}
-	return false
+	return nil
 }
 
 func (s *Store) UserByID(ctx context.Context, id string) (foxauth.User, error) {

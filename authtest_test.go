@@ -41,14 +41,21 @@ type testEnv struct {
 // to the plain-HTTP test server.
 func newTestAuth(t *testing.T, tweak func(*foxauth.Config)) *testEnv {
 	t.Helper()
+	return newTestAuthWith(t, tweak, sqlite.Options{}, "&_txlock=immediate")
+}
+
+// newTestAuthWith also takes the store's options and the end of the DSN, for tests of
+// OnRegister and of a service that does not ask for immediate transactions.
+func newTestAuthWith(t *testing.T, tweak func(*foxauth.Config), opts sqlite.Options, dsnExtra string) *testEnv {
+	t.Helper()
 	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" + dsnExtra
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	inner, err := sqlite.New(t.Context(), db, sqlite.Options{})
+	inner, err := sqlite.New(t.Context(), db, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

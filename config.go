@@ -62,6 +62,8 @@ type Auth struct {
 
 	// Guesses at passwords are limited per account and per address, see login.
 	byAccount, byAddress *limiter
+	// byInvite limits guesses at invite tokens per address, on /register and /invite/check.
+	byInvite *limiter
 	// verify is verifyPassword; tests replace it to count password checks.
 	verify func(hash, password string) (ok, outdated bool, err error)
 }
@@ -87,6 +89,7 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		mux:       http.NewServeMux(),
 		byAccount: newLimiter(cfg.Now, maxAccountAttempts, attemptWindow),
 		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
+		byInvite:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		verify:    verifyPassword,
 	}
 	a.registerRoutes()

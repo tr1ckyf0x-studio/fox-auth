@@ -33,4 +33,21 @@ var migrations = []string{
 	);
 	CREATE INDEX auth_sessions_user ON auth_sessions (user_id);
 	CREATE INDEX auth_sessions_expires ON auth_sessions (expires_at);`,
+	// 3: invites.
+	// An invite stays after use as a record of who joined by it, so created_by and used_by are
+	// plain ids without foreign keys: the people may be deleted later. setup marks the one-time
+	// link that makes the first admin. Unset times and ids are 0 and '', as in auth_users.
+	`CREATE TABLE auth_invites (
+		id         TEXT PRIMARY KEY,
+		token_hash BLOB NOT NULL UNIQUE,
+		note       TEXT NOT NULL DEFAULT '',
+		role       TEXT NOT NULL,
+		data       TEXT NOT NULL DEFAULT '',
+		setup      INTEGER NOT NULL DEFAULT 0,
+		created_by TEXT NOT NULL DEFAULT '',
+		used_by    TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used_at    INTEGER NOT NULL DEFAULT 0
+	);`,
 }

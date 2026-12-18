@@ -9,8 +9,18 @@ import (
 var (
 	ErrNotFound = errors.New("foxauth: not found")
 	ErrTaken    = errors.New("foxauth: already taken") // a unique value (username, email) is in use
-	ErrUsed     = errors.New("foxauth: already used")  // a one-time secret was spent
+	// ErrUsed means a one-time secret cannot be spent: it was spent before, has expired or is unknown.
+	ErrUsed = errors.New("foxauth: already used")
+
+	// ErrUsernameTaken and ErrEmailTaken say which value it was; both are also ErrTaken.
+	ErrUsernameTaken error = takenError{"foxauth: username is already taken"}
+	ErrEmailTaken    error = takenError{"foxauth: email is already taken"}
 )
+
+type takenError struct{ msg string }
+
+func (e takenError) Error() string        { return e.msg }
+func (e takenError) Is(target error) bool { return target == ErrTaken }
 
 // Store keeps everything the library remembers. Package sqlite implements it.
 // Every lookup that finds nothing returns ErrNotFound.
@@ -43,4 +53,21 @@ type Store interface {
 	DeleteSession(ctx context.Context, userID, id string) error
 	DeleteSessionsExcept(ctx context.Context, userID, keepID string) error
 	DeleteExpired(ctx context.Context, now time.Time) error
+
+	// CreateInvite stores inv under the SHA-256 of its token. A setup invite (inv.Setup) first
+	// deletes the unused setup invites before it, so only the newest link works.
+	CreateInvite(ctx context.Context, inv Invite, tokenHash []byte) error
+	// Invites lists the invites that are not setup links, newest first, used ones included.
+	Invites(ctx context.Context) ([]Invite, error)
+	// InviteByHash returns the invite whether or not it is used or expired: that is for the caller to decide.
+	InviteByHash(ctx context.Context, tokenHash []byte) (Invite, error)
+	// RevokeInvite deletes an unused invite. A used one stays as a record and gives ErrUsed;
+	// setup links cannot be revoked by id.
+	RevokeInvite(ctx context.Context, id string) error
+	// Register creates the user, and with inviteHash spends that invite, in one transaction. The
+	// invite decides the role (u.Role is ignored then) and u.CreatedAt is the time of use.
+	// ErrUsed means the invite could not be spent (used, expired, unknown, or a setup link
+	// after an admin exists); ErrUsernameTaken and ErrEmailTaken leave the invite unspent.
+	// A nil inviteHash registers without one.
+	Register(ctx context.Context, u NewUser, inviteHash []byte) (User, error)
 }

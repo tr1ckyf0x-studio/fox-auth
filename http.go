@@ -56,6 +56,7 @@ func (a *Auth) registerRoutes() {
 	a.member("GET /me", a.handleMe)
 	a.public("POST /login", a.handleLogin)
 	a.public("POST /logout", a.handleLogout)
+	a.registerInviteRoutes()
 }
 
 // dispatch hands the request to the mux, but answers in JSON where the mux would answer
