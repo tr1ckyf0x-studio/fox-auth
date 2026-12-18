@@ -78,12 +78,18 @@ func (a *Auth) handleRevokeOthers(w http.ResponseWriter, r *http.Request) {
 	noContent(w)
 }
 
-// loginOf is what the user types to sign in, which is also the key of their attempt count.
-func (a *Auth) loginOf(u User) string {
+// attemptKey is the key of the user's attempt count: what they type to sign in. An account may
+// have no login, such as one that lost an unconfirmed address to its owner. It counts under its
+// id then, apart from everybody who submits an empty sign-in form.
+func (a *Auth) attemptKey(u User) string {
+	login := u.Username
 	if a.cfg.Identifier == ByEmail {
-		return u.Email
+		login = u.Email
 	}
-	return u.Username
+	if login == "" {
+		return "user:" + u.ID
+	}
+	return "account:" + a.accountKey(login)
 }
 
 // checkOwnPassword checks the password of the signed-in user before a change that a session alone
@@ -104,7 +110,7 @@ func (a *Auth) checkOwnPassword(w http.ResponseWriter, r *http.Request, user Use
 	}
 
 	// The same count as at sign-in: a stolen session must not make guessing the password easier.
-	key := "account:" + a.accountKey(a.loginOf(user))
+	key := a.attemptKey(user)
 	if ok, retry := a.byAccount.take(key); !ok {
 		tooManyAttempts(w, retry)
 		return "", false
@@ -232,5 +238,5 @@ func (a *Auth) clearAttempts(ctx context.Context, userID string) {
 		a.cfg.Logger.ErrorContext(ctx, "foxauth: find user to clear attempts", "user", userID, "error", err)
 		return
 	}
-	a.byAccount.reset("account:" + a.accountKey(a.loginOf(user)))
+	a.byAccount.reset(a.attemptKey(user))
 }

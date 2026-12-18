@@ -78,8 +78,13 @@ type Auth struct {
 	byForgot *limiter
 	// byConfirm limits guesses at confirmation tokens per address.
 	byConfirm *limiter
-	// byMail limits the letters to one email address, over all kinds.
-	byMail *limiter
+	// byEmailChange limits requests to change the address per account.
+	byEmailChange *limiter
+	// byMail and byResetMail limit the letters to one email address; password resets have their own
+	// budget. A request counts even if it sends nothing, because the count must not show whether
+	// the address has an account. So a stranger can use up either budget for an hour, but not
+	// keep somebody from resetting their password merely by registering with their address.
+	byMail, byResetMail *limiter
 	// letters counts what inBackground has started, see Wait.
 	letters sync.WaitGroup
 	// verify and hash check and make password hashes, see useArgon; tests replace them to count the calls.
@@ -117,6 +122,9 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byForgot:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byConfirm: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byMail:    newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
+
+		byResetMail:   newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
+		byEmailChange: newLimiter(cfg.Now, maxEmailChanges, attemptWindow),
 	}
 	a.useArgon(currentArgon())
 	a.registerRoutes()

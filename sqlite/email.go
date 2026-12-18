@@ -38,6 +38,14 @@ func (s *Store) CreateEmailToken(ctx context.Context, hash []byte, userID, passw
 	return nil
 }
 
+func (s *Store) DropOtherEmailTokens(ctx context.Context, userID, email string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind = 'confirm' AND data <> ?`, userID, []byte(email))
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: drop older email token: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) CreateResetTokenByEmail(ctx context.Context, hash []byte, email string, expires time.Time) error {
 	if email == "" { // empty means "not set", never a match
 		return foxauth.ErrNotFound
@@ -83,6 +91,9 @@ func (s *Store) ConfirmEmail(ctx context.Context, hash []byte, now time.Time) er
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: take email token: %w", err)
 	}
+	if err := releaseUnconfirmed(ctx, tx, email, userID); err != nil {
+		return err
+	}
 	err = changeEmail(ctx, tx, userID, email,
 		`UPDATE auth_users SET email = ?, email_confirmed = 1 WHERE id = ?`, email, userID)
 	if errors.Is(err, foxauth.ErrNotFound) { // the account is gone, so its link means nothing
@@ -116,6 +127,17 @@ func (s *Store) SetEmail(ctx context.Context, userID, passwordHash, email string
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("foxauth/sqlite: set email: %w", err)
+	}
+	return nil
+}
+
+// releaseUnconfirmed takes the address from an account that never confirmed it, because userID has
+// just proved to own it. A confirmed holder keeps it, and then the unique index refuses userID.
+func releaseUnconfirmed(ctx context.Context, tx *sql.Tx, email, userID string) error {
+	_, err := tx.ExecContext(ctx,
+		`UPDATE auth_users SET email = '' WHERE email = ? AND email <> '' AND email_confirmed = 0 AND id <> ?`, email, userID)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: release unconfirmed email: %w", err)
 	}
 	return nil
 }

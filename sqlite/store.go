@@ -126,10 +126,29 @@ type queryer interface {
 // finding the username or email in the table means that value was taken. That holds
 // whatever transaction mode the service's DSN uses.
 func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User, error) {
-	return insertUser(ctx, s.db, n)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: create user: %w", err)
+	}
+	defer tx.Rollback()
+	u, err := insertUser(ctx, tx, n)
+	if err != nil {
+		return foxauth.User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: create user: %w", err)
+	}
+	return u, nil
 }
 
-func insertUser(ctx context.Context, q queryer, n foxauth.NewUser) (foxauth.User, error) {
+// insertUser needs a transaction: an address it took from another account must go back there if
+// the insert fails.
+func insertUser(ctx context.Context, q *sql.Tx, n foxauth.NewUser) (foxauth.User, error) {
+	if n.EmailConfirmed {
+		if err := releaseUnconfirmed(ctx, q, n.Email, n.ID); err != nil {
+			return foxauth.User{}, err
+		}
+	}
 	_, err := q.ExecContext(ctx,
 		`INSERT INTO auth_users (id, username, email, display_name, email_confirmed, password_hash, role, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

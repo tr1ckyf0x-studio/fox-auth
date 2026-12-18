@@ -241,3 +241,104 @@ func TestEmailRaces(t *testing.T) {
 		})
 	}
 }
+
+// Over the letter limit no token is made, but the one for another address goes.
+func TestDropOtherEmailTokens(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	exp := t0.Add(time.Hour)
+	addEmailUser(t, s, "u1", "old@example.com", true)
+	addEmailUser(t, s, "u2", "cat@example.com", true)
+	_ = s.CreateEmailToken(ctx, []byte("c1"), "u1", "h1", "new@example.com", exp)
+	_ = s.CreateEmailToken(ctx, []byte("c2"), "u2", "h1", "cat2@example.com", exp)
+	_ = s.CreateToken(ctx, "reset", []byte("r"), "u1", nil, exp)
+
+	if err := s.DropOtherEmailTokens(ctx, "u1", "new@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmEmail(ctx, []byte("c1"), t0); err != nil {
+		t.Fatalf("the token for the same address: %v", err)
+	}
+	_ = s.CreateEmailToken(ctx, []byte("c3"), "u1", "h1", "newer@example.com", exp)
+	_ = s.CreateToken(ctx, "reset", []byte("r"), "u1", nil, exp)
+	if err := s.DropOtherEmailTokens(ctx, "u1", "new@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmEmail(ctx, []byte("c3"), t0); !errors.Is(err, foxauth.ErrUsed) {
+		t.Errorf("the token for another address: %v", err)
+	}
+	if err := s.ConfirmEmail(ctx, []byte("c2"), t0); err != nil {
+		t.Errorf("another user's token: %v", err)
+	}
+	if _, _, err := s.TakeToken(ctx, "reset", []byte("r"), t0); err != nil {
+		t.Errorf("a token of another kind: %v", err)
+	}
+}
+
+// Whoever proves an address gets it from an account that never did. That account keeps the rest.
+func TestConfirmedAddressWins(t *testing.T) {
+	confirmed := newUser("u2", "cat", "shared@example.com")
+	confirmed.EmailConfirmed = true
+	for name, take := range map[string]func(*sqlite.Store) error{
+		"change of address": func(s *sqlite.Store) error {
+			addEmailUser(t, s, "u2", "cat@example.com", true)
+			if err := s.CreateEmailToken(t.Context(), []byte("c"), "u2", "h1", "shared@example.com", t0.Add(time.Hour)); err != nil {
+				return err
+			}
+			return s.ConfirmEmail(t.Context(), []byte("c"), t0)
+		},
+		"CreateUser": func(s *sqlite.Store) error { _, err := s.CreateUser(t.Context(), confirmed); return err },
+		"Register":   func(s *sqlite.Store) error { _, err := s.Register(t.Context(), confirmed, nil); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, holderConfirmed := range []bool{false, true} {
+				s := newStore(t)
+				addEmailUser(t, s, "u1", "shared@example.com", holderConfirmed)
+				if err := s.CreateSession(t.Context(), "u1", sessionAt("s1", t0), []byte("t")); err != nil {
+					t.Fatal(err)
+				}
+				err := take(s)
+				if holderConfirmed {
+					if !errors.Is(err, foxauth.ErrEmailTaken) {
+						t.Errorf("a confirmed holder: %v", err)
+					}
+					wantEmail(t, s, "u1", "shared@example.com", true)
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantEmail(t, s, "u2", "shared@example.com", true)
+				wantEmail(t, s, "u1", "", false)
+				if h, _ := s.PasswordHash(t.Context(), "u1"); h != "h1" {
+					t.Errorf("the other account's password hash = %q", h)
+				}
+				if list, _ := s.Sessions(t.Context(), "u1"); len(list) != 1 {
+					t.Errorf("the other account's sessions: %+v", list)
+				}
+			}
+		})
+	}
+}
+
+// An account that is not created after all takes nothing from anybody, and an address that is
+// not confirmed displaces nobody.
+func TestOnlyASuccessfulConfirmationMovesAnAddress(t *testing.T) {
+	s := newStore(t)
+	addEmailUser(t, s, "u1", "shared@example.com", false)
+	if _, err := s.CreateUser(t.Context(), newUser("u2", "cat", "")); err != nil {
+		t.Fatal(err)
+	}
+	sameName := newUser("u3", "cat", "shared@example.com")
+	sameName.EmailConfirmed = true
+	if _, err := s.CreateUser(t.Context(), sameName); !errors.Is(err, foxauth.ErrUsernameTaken) {
+		t.Errorf("CreateUser: %v", err)
+	}
+	if _, err := s.Register(t.Context(), sameName, nil); !errors.Is(err, foxauth.ErrUsernameTaken) {
+		t.Errorf("Register: %v", err)
+	}
+	if _, err := s.CreateUser(t.Context(), newUser("u4", "dog", "shared@example.com")); !errors.Is(err, foxauth.ErrEmailTaken) {
+		t.Errorf("unconfirmed: %v", err)
+	}
+	wantEmail(t, s, "u1", "shared@example.com", false)
+}

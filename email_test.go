@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -219,44 +220,70 @@ func TestLetterIsSentAfterTheAnswer(t *testing.T) {
 	}
 }
 
-// At most three letters an hour go to one address, whatever they are about, and the answers
-// do not show it.
+// Three letters an hour go to one address, and the answers do not show when that is over.
+// Reset letters have a budget of their own: registering with somebody's address must not keep
+// them from getting back into their account.
 func TestLettersPerAddressAreLimited(t *testing.T) {
 	env := newTestAuth(t, openByEmail)
+	env.addEmailUser("", "fox@example.com", true)
 	env.addEmailUser("", "other@example.com", true)
+	for range 3 {
+		env.registerByEmail("fox@example.com")
+		env.Letter("fox@example.com")
+	}
 	env.registerByEmail("fox@example.com")
-	env.wantConfirm(tokenIn(t, env.Letter("fox@example.com"), "/confirm"), "registered")
-	env.registerByEmail("fox@example.com")
-	env.Letter("fox@example.com") // already registered
-	env.forgot("fox@example.com")
-	third := tokenIn(t, env.Letter("fox@example.com"), "/reset")
+	env.wantNoLetters()
 
+	var last string
+	for range 3 {
+		env.forgot("fox@example.com")
+		last = tokenIn(t, env.Letter("fox@example.com"), "/reset")
+	}
 	if status, body, _ := env.forgot("fox@example.com"); status != http.StatusAccepted || body != "{}\n" {
 		t.Errorf("over the limit: %d %q", status, body)
 	}
-	env.registerByEmail("fox@example.com")
 	env.wantNoLetters()
 	env.forgot("other@example.com") // somebody else's letters are not affected
 	env.Letter("other@example.com")
 
 	// A request that sends nothing must not kill the link sent before it.
-	if status, body, _ := env.resetPassword(third, newPassword); status != http.StatusNoContent {
-		t.Fatalf("the third letter's link: %d %s", status, body)
+	if status, body, _ := env.resetPassword(last, newPassword); status != http.StatusNoContent {
+		t.Fatalf("the last letter's link: %d %s", status, body)
 	}
 	env.Clock.Advance(time.Hour)
 	env.forgot("fox@example.com")
 	env.Letter("fox@example.com")
+	env.registerByEmail("fox@example.com")
+	env.Letter("fox@example.com")
 }
 
-// Asking about an address that gets no letter must not use up the letters of its owner.
-func TestOnlySentLettersCount(t *testing.T) {
-	env := newTestAuth(t, openByEmail)
-	for range 5 {
+// Every request counts, also one that sends nothing: a count that depended on it would show who
+// has an account.
+func TestRequestsWithoutALetterCountToo(t *testing.T) {
+	env := newTestAuth(t, nil)
+	for range 3 {
 		env.forgot("fox@example.com")
 	}
 	env.wantNoLetters()
-	env.registerByEmail("fox@example.com")
-	env.Letter("fox@example.com")
+	env.addEmailUser("fox", "fox@example.com", true)
+	env.forgot("fox@example.com")
+	env.wantNoLetters()
+}
+
+// The same for a change to an address somebody else has confirmed. The count shows once they leave.
+func TestRequestsForATakenAddressCount(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.addEmailUser("me", "", false)
+	victim := env.addEmailUser("victim", "victim@example.com", true)
+	env.SignIn("me")
+	for range 3 {
+		env.changeEmail("victim@example.com", goodPassword)
+	}
+	if err := env.Store.DeleteUser(t.Context(), victim); err != nil {
+		t.Fatal(err)
+	}
+	env.changeEmail("victim@example.com", goodPassword)
+	env.wantNoLetters()
 }
 
 func TestOpenEmailRegistration(t *testing.T) {
@@ -516,13 +543,181 @@ func TestChangeEmailTakenMeanwhile(t *testing.T) {
 func TestChangeEmailToATakenAddress(t *testing.T) {
 	env := newTestAuth(t, nil)
 	id := env.addEmailUser("fox", "fox@example.com", true)
-	env.addEmailUser("cat", "cat@example.com", false)
+	env.addEmailUser("cat", "cat@example.com", true)
 	env.SignIn("fox")
 	if status, body, _ := env.changeEmail("cat@example.com", goodPassword); status != http.StatusAccepted || body != confirmEmailBody {
 		t.Fatalf("answered %d %s", status, body)
 	}
 	env.wantNoLetters()
 	env.wantEmail(id, "fox@example.com", true)
+}
+
+// The caller's own links must not show either whether an address has an account: the request
+// leaves the same tokens and the same letter count behind in both cases.
+func TestChangeEmailDoesNotTellWhoIsRegistered(t *testing.T) {
+	const own, victim = "mine2@example.com", "victim@example.com"
+	for name, before := range map[string]int{"under the letter limit": 0, "over the letter limit": 3} {
+		t.Run(name, func(t *testing.T) {
+			probe := func(taken bool) (answers []string) {
+				env := newTestAuth(t, nil)
+				env.addEmailUser("me", "me@example.com", true)
+				if taken {
+					env.addEmailUser("victim", victim, true)
+				}
+				env.SignIn("me")
+				note := func(status int, body string, _ http.Header) {
+					answers = append(answers, fmt.Sprint(status, " ", body))
+				}
+				for range before {
+					note(env.changeEmail(victim, goodPassword))
+				}
+				env.Letters()
+				note(env.changeEmail(own, goodPassword))
+				token := tokenIn(t, env.Letter(own), "/confirm")
+				note(env.changeEmail(victim, goodPassword))
+				note(env.confirm(token))
+				return answers
+			}
+			free, taken := probe(false), probe(true)
+			if !slices.Equal(free, taken) {
+				t.Errorf("a free address answers\n%q\na taken one\n%q", free, taken)
+			}
+			// The person asked for another address last, so the older link is dead.
+			if last := free[len(free)-1]; !strings.Contains(last, "link_invalid") {
+				t.Errorf("the older link answered %s", last)
+			}
+		})
+	}
+}
+
+func TestNewerChangeOfAddressEndsTheOlder(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.addEmailUser("fox", "old@example.com", true)
+	env.SignIn("fox")
+	env.changeEmail("first@example.com", goodPassword)
+	first := tokenIn(t, env.Letter("first@example.com"), "/confirm")
+	env.changeEmail("second@example.com", goodPassword)
+	second := tokenIn(t, env.Letter("second@example.com"), "/confirm")
+
+	status, body, _ := env.confirm(first)
+	wantError(t, status, body, http.StatusNotFound, "link_invalid")
+	env.wantEmail(id, "old@example.com", true)
+	env.wantConfirm(second, "confirmed")
+	env.wantEmail(id, "second@example.com", true)
+}
+
+// Over the letter limit the last letter for the same address is still the one to use.
+func TestChangeEmailOverTheLetterLimitKeepsTheLastLink(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.addEmailUser("fox", "old@example.com", true)
+	env.SignIn("fox")
+	var last string
+	for range 3 {
+		env.changeEmail("new@example.com", goodPassword)
+		last = tokenIn(t, env.Letter("new@example.com"), "/confirm")
+	}
+	if status, body, _ := env.changeEmail("new@example.com", goodPassword); status != http.StatusAccepted || body != confirmEmailBody {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	env.wantNoLetters()
+	env.wantConfirm(last, "confirmed")
+	env.wantEmail(id, "new@example.com", true)
+}
+
+func TestChangeEmailIsLimitedPerAccount(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.addEmailUser("fox", "", false)
+	env.addEmailUser("cat", "", false)
+	env.SignIn("fox")
+	cat := env.Browser()
+	cat.SignIn("cat")
+	for i := range 30 {
+		if status, body, _ := env.changeEmail(fmt.Sprintf("user%d@example.com", i), goodPassword); status != http.StatusAccepted {
+			t.Fatalf("request %d: %d %s", i, status, body)
+		}
+	}
+	for _, password := range []string{goodPassword, "not the password"} { // refused before the password is looked at
+		status, body, hdr := env.changeEmail("more@example.com", password)
+		wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+		if hdr.Get("Retry-After") == "" {
+			t.Error("no Retry-After")
+		}
+	}
+	if status, _, _ := cat.changeEmail("more@example.com", goodPassword); status != http.StatusAccepted {
+		t.Errorf("another account behind the same address: %d", status)
+	}
+	env.Clock.Advance(15 * time.Minute)
+	if status, _, _ := env.changeEmail("more@example.com", goodPassword); status != http.StatusAccepted {
+		t.Errorf("after the window: %d", status)
+	}
+}
+
+// An invited account may sit on an address it never confirmed, by a typo or on purpose. Whoever
+// proves the address gets it; the other account keeps everything else and can put it right.
+func TestOwnerGetsAnAddressSomebodyNeverConfirmed(t *testing.T) {
+	env := newTestAuth(t, openByEmail)
+	_, invite := env.newInvite(foxauth.NewInvite{})
+	invited := env.Browser()
+	if status, body, _ := invited.Register(map[string]string{"token": invite, "email": "owner@example.com", "password": goodPassword}); status != http.StatusCreated {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	typo := tokenIn(t, env.Letter("owner@example.com"), "/confirm")
+
+	status, body, _ := env.Register(map[string]string{"email": "owner@example.com", "password": newPassword})
+	if status != http.StatusAccepted || body != confirmEmailBody {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	env.wantConfirm(tokenIn(t, env.Letter("owner@example.com"), "/confirm"), "registered")
+	if status, body, _ := env.Browser().PostLogin("owner@example.com", newPassword); status != http.StatusOK {
+		t.Fatalf("the owner's sign-in: %d %s", status, body)
+	}
+	if status, _, _ := env.Browser().PostLogin("owner@example.com", goodPassword); status != http.StatusUnauthorized {
+		t.Errorf("the invited account's password opens the owner's account: %d", status)
+	}
+	status, body, _ = env.confirm(typo)
+	wantError(t, status, body, http.StatusConflict, "email_taken")
+
+	if status, body := invited.Get("/api/auth/me"); status != http.StatusOK || !strings.Contains(body, `"email":"","email_confirmed":false`) {
+		t.Fatalf("the invited account: %d %s", status, body)
+	}
+	// Its login is empty now. Attempts to sign in with an empty login must not count against it.
+	for range 10 {
+		env.Browser().PostLogin("", "not the password")
+	}
+	if status, body, _ := invited.changeEmail("right@example.com", goodPassword); status != http.StatusAccepted {
+		t.Fatalf("the right address: %d %s", status, body)
+	}
+	env.wantConfirm(tokenIn(t, env.Letter("right@example.com"), "/confirm"), "confirmed")
+	if status, body, _ := env.Browser().PostLogin("right@example.com", goodPassword); status != http.StatusOK {
+		t.Fatalf("sign-in with the right address: %d %s", status, body)
+	}
+}
+
+func TestChangeEmailToAnAddressSomebodyNeverConfirmed(t *testing.T) {
+	env := newTestAuth(t, nil)
+	fox := env.addEmailUser("fox", "fox@example.com", true)
+	cat := env.addEmailUser("cat", "shared@example.com", false)
+	env.SignIn("fox")
+	if status, body, _ := env.changeEmail("shared@example.com", goodPassword); status != http.StatusAccepted || body != confirmEmailBody {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	token := tokenIn(t, env.Letter("shared@example.com"), "/confirm")
+	env.wantEmail(cat, "shared@example.com", false) // only a confirmation moves it
+	env.wantConfirm(token, "confirmed")
+	env.wantEmail(fox, "shared@example.com", true)
+	env.wantEmail(cat, "", false)
+}
+
+// A token with a user is a change of address, never a registration, even if the user is gone.
+func TestConfirmTokenOfAMissingAccount(t *testing.T) {
+	env := newTestAuth(t, openByEmail)
+	secret := foxauth.NewSecret()
+	err := env.Store.CreateToken(t.Context(), "confirm", foxauth.HashSecret(secret), "gone", []byte("fox@example.com"), env.Clock.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body, _ := env.confirm(secret)
+	wantError(t, status, body, http.StatusNotFound, "link_invalid")
 }
 
 func TestUnconfirmedAddressGetsANewLetter(t *testing.T) {
@@ -717,6 +912,20 @@ func TestFailedLetterIsLoggedWithoutSecrets(t *testing.T) {
 	}
 	if token == "" || strings.Contains(got, token) || strings.Contains(strings.ToLower(got), "red.fox") {
 		t.Errorf("the log gives away the link or the address: %q", got)
+	}
+}
+
+func TestRedactLetter(t *testing.T) {
+	const link = "https://example.com/reset#token=s3cret"
+	for _, c := range []struct{ to, in, want string }{
+		{"a@example.com", "550 a mailbox at A@Example.com is unavailable, cannot say a name", "550 [redacted] mailbox at [redacted]@Example.com is unavailable, cannot say [redacted] name"},
+		{"red.fox@example.com", "unknown user red.fox; red.fox@relay.example.net", "unknown user [redacted]; [redacted]@relay.example.net"},
+		{"fox+tag+@example.com", "no fox+tag+ here, foxes stay", "no [redacted] here, foxes stay"},
+		{"fox@example.com", "cannot post " + link + " (s3cret)", "cannot post [redacted] ([redacted])"},
+	} {
+		if got := foxauth.RedactLetter(c.in, c.to, link); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.to, got, c.want)
+		}
 	}
 }
 

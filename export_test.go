@@ -19,7 +19,10 @@ var (
 	HashSecret = hashSecret
 )
 
-var FragmentLink = fragmentLink
+var (
+	FragmentLink = fragmentLink
+	RedactLetter = redactLetter
+)
 
 var (
 	NormalizeUsername = normalizeUsername

@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	maxLettersPerHour = 3
+	maxLettersPerHour = 3  // to one address, see byMail
+	maxEmailChanges   = 30 // per account and attemptWindow
 	mailTimeout       = 30 * time.Second
 )
 
@@ -111,13 +112,12 @@ func (a *Auth) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 func (a *Auth) sendResetLetter(ctx context.Context, email string) {
 	// Before the token is made: it replaces the one in the last letter, which must keep working
 	// when no new letter goes out.
-	if ok, _ := a.byMail.take(email); !ok {
+	if ok, _ := a.byResetMail.take(email); !ok {
 		return
 	}
 	secret := newSecret()
 	err := a.store.CreateResetTokenByEmail(ctx, hashSecret(secret), email, a.cfg.Now().Add(a.cfg.ResetTTL))
 	if err != nil {
-		a.byMail.giveBack(email)
 		if !errors.Is(err, ErrNotFound) { // ErrNotFound: no account that a letter may reset
 			a.cfg.Logger.ErrorContext(ctx, "foxauth: create reset token", "error", err)
 		}
@@ -141,6 +141,11 @@ func (a *Auth) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	user, _ := UserFrom(r.Context()) // member: RequireUser has checked
+	// Each request may send a letter to a different address, which the letter limit does not stop.
+	if ok, retry := a.byEmailChange.take(user.ID); !ok {
+		tooManyAttempts(w, retry)
+		return
+	}
 	hash, ok := a.checkOwnPassword(w, r, user, req.Password)
 	if !ok {
 		return
@@ -177,30 +182,41 @@ func (a *Auth) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
 
 // askToConfirm sends a letter with which the address of userID becomes email. passwordHash is
 // the hash that was just verified; if it is no longer stored the error is ErrNotFound.
-// An address that belongs to somebody else is no error: only the letter is left out, so the
-// caller cannot find out who has an account. Nobody ever sees the token made for it.
+//
+// An address that somebody else has confirmed is no error: only the letter is left out. The
+// letter count and the stored tokens end up the same as for a free address, or the caller could
+// find out who has an account by watching their own links. Nobody ever sees the token made for it.
 func (a *Auth) askToConfirm(ctx context.Context, userID, passwordHash, email string) error {
-	if ok, _ := a.byMail.take(email); !ok { // before the token is made, see sendResetLetter
-		return nil
+	if ok, _ := a.byMail.take(email); !ok {
+		// No letter, so no new token: the link in the last letter to this address must keep working.
+		// A link for another address is dead all the same, because this request is the newer one.
+		return a.store.DropOtherEmailTokens(ctx, userID, email)
 	}
 	secret := newSecret()
 	err := a.store.CreateEmailToken(ctx, hashSecret(secret), userID, passwordHash, email, a.cfg.Now().Add(a.cfg.ConfirmTTL))
 	if err != nil {
-		a.byMail.giveBack(email)
 		return err
 	}
-	owner, err := a.store.UserByEmail(ctx, email)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		a.byMail.giveBack(email)
+	owner, err := a.confirmedOwner(ctx, email)
+	if err != nil {
 		return err
 	}
-	if err == nil && owner.ID != userID {
-		a.byMail.giveBack(email)
+	if owner != "" && owner != userID {
 		return nil
 	}
 	link := fragmentLink(a.cfg.PublicURL, a.cfg.Links.Confirm, secret)
 	a.inBackground(ctx, func(ctx context.Context) { a.deliver(ctx, MailConfirm, email, link) })
 	return nil
+}
+
+// confirmedOwner returns the id of the account that has confirmed the address, or "". An account
+// that never confirmed it does not count: it loses the address to whoever does (see Store).
+func (a *Auth) confirmedOwner(ctx context.Context, email string) (userID string, err error) {
+	owner, err := a.store.UserByEmail(ctx, email)
+	if errors.Is(err, ErrNotFound) || err == nil && !owner.EmailConfirmed {
+		return "", nil
+	}
+	return owner.ID, err
 }
 
 // pendingRegistration is a registration that waits for its address to be confirmed. It lives
@@ -217,9 +233,9 @@ func (a *Auth) opensByEmail() bool {
 	return a.cfg.Registration == Open && a.cfg.Identifier == ByEmail
 }
 
-// askToConfirmRegistration puts nu aside and sends the letter that completes it. When the
-// address already has an account its owner gets another letter instead, and everything else is
-// the same, down to a token nobody will ever see: the visitor must not notice the difference.
+// askToConfirmRegistration puts nu aside and sends the letter that completes it. When somebody
+// has already confirmed the address, they get another letter instead and everything else is the
+// same, down to a token nobody will ever see: the visitor must not notice the difference.
 func (a *Auth) askToConfirmRegistration(ctx context.Context, nu NewUser) error {
 	if ok, _ := a.byMail.take(nu.Email); !ok {
 		return nil
@@ -230,16 +246,15 @@ func (a *Auth) askToConfirmRegistration(ctx context.Context, nu NewUser) error {
 	}
 	secret := newSecret()
 	if err := a.store.CreateToken(ctx, tokenConfirm, hashSecret(secret), "", data, a.cfg.Now().Add(a.cfg.ConfirmTTL)); err != nil {
-		a.byMail.giveBack(nu.Email)
 		return err
 	}
 	kind, link := MailConfirm, fragmentLink(a.cfg.PublicURL, a.cfg.Links.Confirm, secret)
-	switch _, err := a.store.UserByEmail(ctx, nu.Email); {
-	case err == nil:
-		kind, link = MailAlreadyRegistered, a.cfg.PublicURL+a.cfg.Links.Login
-	case !errors.Is(err, ErrNotFound):
-		a.byMail.giveBack(nu.Email)
+	owner, err := a.confirmedOwner(ctx, nu.Email)
+	if err != nil {
 		return err
+	}
+	if owner != "" {
+		kind, link = MailAlreadyRegistered, a.cfg.PublicURL+a.cfg.Links.Login
 	}
 	a.inBackground(ctx, func(ctx context.Context) { a.deliver(ctx, kind, nu.Email, link) })
 	return nil
@@ -290,9 +305,12 @@ func (a *Auth) confirmRegistration(ctx context.Context, tokenHash []byte, now ti
 	if !a.opensByEmail() {
 		return ErrUsed
 	}
-	_, data, err := a.store.TakeToken(ctx, tokenConfirm, tokenHash, now)
+	userID, data, err := a.store.TakeToken(ctx, tokenConfirm, tokenHash, now)
 	if err != nil {
 		return err
+	}
+	if userID != "" { // a change of address whose account is gone
+		return ErrUsed
 	}
 	var p pendingRegistration
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -320,12 +338,28 @@ func (a *Auth) deliver(ctx context.Context, kind MailKind, to, link string) {
 // redactLetter takes the link, its secret and the name in front of the @ out of an error. Mail
 // servers repeat the recipient in their refusals, and the domain is enough to find the cause.
 func redactLetter(s, to, link string) string {
+	const redacted = "[redacted]"
 	name, _, _ := strings.Cut(to, "@")
 	_, secret, _ := strings.Cut(link, "#token=")
-	for _, private := range []string{link, secret, name} {
-		if private != "" {
-			s = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(private)).ReplaceAllLiteralString(s, "[redacted]")
-		}
+	s = strings.ReplaceAll(s, link, redacted)
+	if secret != "" {
+		s = strings.ReplaceAll(s, secret, redacted)
 	}
-	return s
+	// With its @ the name is certain. Alone it counts only as a whole word, or a name like "a"
+	// would turn the rest of the message into noise.
+	quoted := regexp.QuoteMeta(name)
+	s = regexp.MustCompile(`(?i)`+quoted+`@`).ReplaceAllLiteralString(s, redacted+"@")
+	if wordAtStart.MatchString(name) {
+		quoted = `\b` + quoted
+	}
+	if wordAtEnd.MatchString(name) {
+		quoted += `\b`
+	}
+	return regexp.MustCompile(`(?i)`+quoted).ReplaceAllLiteralString(s, redacted)
 }
+
+// \b needs a letter or digit on one side, and a name may begin or end with something else ("fox+").
+var (
+	wordAtStart = regexp.MustCompile(`^\w`)
+	wordAtEnd   = regexp.MustCompile(`\w$`)
+)

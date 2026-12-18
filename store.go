@@ -33,6 +33,11 @@ func (e takenError) Is(target error) bool { return target == ErrTaken }
 
 // Store keeps everything the library remembers. Package sqlite implements it.
 // Every lookup that finds nothing returns ErrNotFound.
+//
+// Whoever confirms an email address gets it. When an address becomes confirmed (ConfirmEmail, or
+// CreateUser and Register with EmailConfirmed), the same transaction clears it from another
+// account that never confirmed it; that account keeps everything else, its sessions included.
+// An address another account has confirmed is ErrEmailTaken.
 type Store interface {
 	CreateUser(ctx context.Context, u NewUser) (User, error)
 	UserByID(ctx context.Context, id string) (User, error)
@@ -74,6 +79,8 @@ type Store interface {
 	// the user's older confirm tokens. Like CreatePasswordSession it applies only while
 	// passwordHash, the hash that was verified, is still the stored one; otherwise ErrNotFound.
 	CreateEmailToken(ctx context.Context, hash []byte, userID, passwordHash, email string, expires time.Time) error
+	// DropOtherEmailTokens removes userID's confirm tokens for any address but email.
+	DropOtherEmailTokens(ctx context.Context, userID, email string) error
 	// CreateResetTokenByEmail stores a reset token for the account with that address, in place of
 	// its older ones, if the address is confirmed and the account has a password; otherwise it is
 	// ErrNotFound. Finding the account and storing the token is one atomic step, so a link can
