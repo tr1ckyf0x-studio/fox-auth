@@ -71,9 +71,9 @@ func TestNewDefaults(t *testing.T) {
 		t.Errorf("Identifier, Registration = %q, %q", got.Identifier, got.Registration)
 	}
 	for name, pair := range map[string][2]time.Duration{
-		"SessionTTL": {got.SessionTTL, 30 * 24 * time.Hour},
+		"SessionTTL": {got.SessionTTL, 90 * 24 * time.Hour},
 		"InviteTTL":  {got.InviteTTL, 7 * 24 * time.Hour},
-		"ResetTTL":   {got.ResetTTL, time.Hour},
+		"ResetTTL":   {got.ResetTTL, 24 * time.Hour},
 		"ConfirmTTL": {got.ConfirmTTL, 24 * time.Hour},
 	} {
 		if pair[0] != pair[1] {

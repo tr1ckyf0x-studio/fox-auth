@@ -13,12 +13,11 @@ import (
 
 // Config describes one service's sign-in. Only PublicURL is required.
 type Config struct {
-	PublicURL string // "https://example.com": passkey domain, origin, links
-	SiteName  string
-	// Identifier is empty for ByUsername. Registration is empty for Closed, the safe choice.
-	Identifier   Identifier
-	Registration Registration
-	// Zero means the default: 30 days, 7 days, 1 hour, 24 hours.
+	PublicURL    string // "https://example.com": passkey domain, origin, links
+	SiteName     string
+	Identifier   Identifier   // empty means ByUsername
+	Registration Registration // empty means Closed, the safe choice
+	// Zero means the default: 90 days, 7 days, 24 hours, 24 hours.
 	SessionTTL, InviteTTL, ResetTTL, ConfirmTTL time.Duration
 	TrustedProxies                              []netip.Prefix
 	ClientIPHeader                              string      // such as "CF-Connecting-IP"; believed only from TrustedProxies
@@ -108,9 +107,9 @@ func (c *Config) normalize() error {
 		c.OIDC = &copied
 	}
 
-	defaultDuration(&c.SessionTTL, 30*24*time.Hour)
+	defaultDuration(&c.SessionTTL, 90*24*time.Hour)
 	defaultDuration(&c.InviteTTL, 7*24*time.Hour)
-	defaultDuration(&c.ResetTTL, time.Hour)
+	defaultDuration(&c.ResetTTL, 24*time.Hour)
 	defaultDuration(&c.ConfirmTTL, 24*time.Hour)
 
 	defaultString(&c.Links.Invite, "/invite")

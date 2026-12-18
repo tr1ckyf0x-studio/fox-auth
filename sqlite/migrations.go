@@ -5,11 +5,11 @@ package sqlite
 var migrations = []string{
 	// 1: users.
 	// An empty username or email means "not set" (the service signs in by only one of them),
-	// so the unique indexes skip empty values. NOCASE: "Fox" and "fox" are the same person.
+	// so the unique indexes skip empty values. Comparison is exact: the service normalises identifiers before they reach the store.
 	`CREATE TABLE auth_users (
 		id              TEXT PRIMARY KEY,
-		username        TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
-		email           TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+		username        TEXT NOT NULL DEFAULT '',
+		email           TEXT NOT NULL DEFAULT '',
 		display_name    TEXT NOT NULL DEFAULT '',
 		email_confirmed INTEGER NOT NULL DEFAULT 0,
 		password_hash   TEXT NOT NULL DEFAULT '',

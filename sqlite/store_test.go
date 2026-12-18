@@ -3,7 +3,9 @@ package sqlite_test
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,8 +17,13 @@ import (
 
 func openDB(t *testing.T) *sql.DB {
 	t.Helper()
+	return openDBWith(t, "&_txlock=immediate")
+}
+
+func openDBWith(t *testing.T, extra string) *sql.DB {
+	t.Helper()
 	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" + extra
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -129,8 +136,8 @@ func TestUsernameAndEmailUnique(t *testing.T) {
 	if _, err := s.CreateUser(ctx, newUser("u3", "", "fox@example.com")); !errors.Is(err, foxauth.ErrTaken) {
 		t.Errorf("same email: %v, want ErrTaken", err)
 	}
-	if _, err := s.CreateUser(ctx, newUser("u4", "FOX", "")); !errors.Is(err, foxauth.ErrTaken) {
-		t.Errorf("same username in other case: %v, want ErrTaken", err)
+	if _, err := s.CreateUser(ctx, newUser("u1", "other", "")); err == nil || errors.Is(err, foxauth.ErrTaken) {
+		t.Errorf("same id: %v, want a plain error", err)
 	}
 
 	// Empty values are "not set", so any number of accounts may share them.
@@ -212,5 +219,37 @@ func TestUsersAndCountAdmins(t *testing.T) {
 	}
 	if n, err := s.CountAdmins(ctx); err != nil || n != 1 {
 		t.Errorf("CountAdmins = %d, %v", n, err)
+	}
+}
+
+// The store must not rely on the service's DSN asking for immediate transactions.
+func TestConcurrentSameUsernameWithoutImmediateTx(t *testing.T) {
+	s, err := sqlite.New(t.Context(), openDBWith(t, ""), sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = s.CreateUser(t.Context(), newUser(fmt.Sprintf("u%d", i), "fox", ""))
+		}()
+	}
+	wg.Wait()
+
+	var created int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			created++
+		case !errors.Is(err, foxauth.ErrTaken):
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if created != 1 {
+		t.Errorf("%d creations succeeded, want exactly 1", created)
 	}
 }
