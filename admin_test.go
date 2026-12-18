@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
 )
@@ -46,6 +47,7 @@ func TestAdminRoutesNeedAnAdmin(t *testing.T) {
 func TestAdminListsUsers(t *testing.T) {
 	env := newTestAuth(t, nil)
 	admin, _ := env.adminBrowser("boss")
+	env.Clock.Advance(time.Second) // users are listed oldest first; ties would fall to the random ids
 	env.AddPasswordUser("fox", "fox@example.com")
 	status, body, _ := admin.Send(http.MethodGet, "/api/auth/admin/users", "")
 	if status != http.StatusOK {
@@ -96,13 +98,13 @@ func TestLastAdminStays(t *testing.T) {
 	admin.wantMe(http.StatusOK)
 
 	// With a second admin, an admin may step down.
-	_, second := env.adminBrowser("deputy")
+	deputy, second := env.adminBrowser("deputy")
 	if status, body, _ := admin.Send(http.MethodPut, "/api/auth/admin/users/"+id+"/role", `{"role":"user"}`); status != http.StatusOK {
 		t.Fatalf("answered %d %s", status, body)
 	}
 	// And now the deputy is the last one.
-	status, body, _ = admin.Send(http.MethodDelete, "/api/auth/admin/users/"+second, "")
-	wantError(t, status, body, http.StatusForbidden, "forbidden")
+	status, body, _ = deputy.Send(http.MethodDelete, "/api/auth/admin/users/"+second, "")
+	wantError(t, status, body, http.StatusConflict, "last_admin")
 }
 
 func TestAdminMayDeleteThemselvesWhenNotLast(t *testing.T) {

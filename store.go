@@ -40,10 +40,13 @@ type Store interface {
 	UserByEmail(ctx context.Context, email string) (User, error)
 	// PasswordHash is empty for an account without a password.
 	PasswordHash(ctx context.Context, userID string) (string, error)
-	// ChangePassword replaces the hash and ends the user's sessions except keepSessionID, in one
-	// transaction: a new password that left an old session alive would be half a change. An empty
-	// keepSessionID ends them all. An unknown id is ErrNotFound.
-	ChangePassword(ctx context.Context, userID, hash, keepSessionID string) error
+	// ChangePassword replaces the hash, ends the user's sessions except keepSessionID and removes
+	// the user's outstanding reset links, in one transaction: a new password that left an old
+	// session or link alive would be half a change. An empty keepSessionID ends every session.
+	// A non-empty oldHash makes the change conditional: it applies only while oldHash is still
+	// the stored hash, otherwise nothing changes and the answer is ErrNotFound (as it is for an
+	// unknown user). An empty oldHash is unconditional, for a reset.
+	ChangePassword(ctx context.Context, userID, oldHash, newHash, keepSessionID string) error
 	// ReplacePasswordHash swaps old for new only while the user still has old, so a password
 	// changed meanwhile is not undone. ErrNotFound means the hash is no longer old (or no such user).
 	ReplacePasswordHash(ctx context.Context, userID, old, new string) error
@@ -68,6 +71,11 @@ type Store interface {
 
 	// CreateSession stores s for userID under the SHA-256 of its token.
 	CreateSession(ctx context.Context, userID string, s Session, tokenHash []byte) error
+	// CreatePasswordSession is CreateSession for a sign-in by password: it stores the session
+	// only while passwordHash, the hash that was verified, is still the user's stored one, decided
+	// in the statement that inserts it. Otherwise (the password was changed or reset meanwhile, or
+	// the user is gone) it is ErrNotFound and no session exists.
+	CreatePasswordSession(ctx context.Context, userID string, s Session, tokenHash []byte, passwordHash string) error
 	// SessionUser returns the session and its user, whether or not the session has expired:
 	// that is for the caller to decide.
 	SessionUser(ctx context.Context, tokenHash []byte) (Session, User, error)

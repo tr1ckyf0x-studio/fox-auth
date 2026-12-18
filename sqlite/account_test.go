@@ -40,7 +40,7 @@ func TestChangePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.ChangePassword(ctx, "u1", "new", "keep"); err != nil {
+	if err := s.ChangePassword(ctx, "u1", "", "new", "keep"); err != nil {
 		t.Fatal(err)
 	}
 	if h, _ := s.PasswordHash(ctx, "u1"); h != "new" {
@@ -54,7 +54,7 @@ func TestChangePassword(t *testing.T) {
 	}
 
 	// An empty id keeps nothing.
-	if err := s.ChangePassword(ctx, "u1", "newer", ""); err != nil {
+	if err := s.ChangePassword(ctx, "u1", "", "newer", ""); err != nil {
 		t.Fatal(err)
 	}
 	if list, _ := s.Sessions(ctx, "u1"); len(list) != 0 {
@@ -62,9 +62,87 @@ func TestChangePassword(t *testing.T) {
 	}
 }
 
+// With an old hash, the change applies only while that hash is still the stored one: a reset
+// that finished meanwhile is not undone, and nothing else changes with it.
+func TestChangePasswordOnlyFromTheOldHash(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	in := newUser("u1", "fox", "")
+	in.PasswordHash = "reset-result"
+	if _, err := s.CreateUser(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSession(ctx, "u1", sessionAt("s1", t0), []byte("h")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateToken(ctx, "reset", []byte("t"), "u1", nil, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangePassword(ctx, "u1", "stale-old", "loop", "s1"); !errors.Is(err, foxauth.ErrNotFound) {
+		t.Fatalf("stale: %v", err)
+	}
+	if h, _ := s.PasswordHash(ctx, "u1"); h != "reset-result" {
+		t.Errorf("hash = %q", h)
+	}
+	if _, _, err := s.TakeToken(ctx, "reset", []byte("t"), t0); err != nil {
+		t.Errorf("a refused change spent the token: %v", err)
+	}
+	if err := s.ChangePassword(ctx, "u1", "reset-result", "mine", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.PasswordHash(ctx, "u1"); h != "mine" {
+		t.Errorf("hash = %q", h)
+	}
+}
+
+func TestChangePasswordEndsOutstandingResetLinks(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	if _, err := s.CreateUser(ctx, newUser("u1", "fox", "")); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.CreateToken(ctx, "reset", []byte("r"), "u1", nil, t0.Add(time.Hour))
+	_ = s.CreateToken(ctx, "confirm", []byte("c"), "u1", nil, t0.Add(time.Hour))
+	if err := s.ChangePassword(ctx, "u1", "", "new", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.TakeToken(ctx, "reset", []byte("r"), t0); !errors.Is(err, foxauth.ErrUsed) {
+		t.Errorf("reset link survived: %v", err)
+	}
+	if _, _, err := s.TakeToken(ctx, "confirm", []byte("c"), t0); err != nil {
+		t.Errorf("another kind was removed: %v", err)
+	}
+}
+
+func TestCreatePasswordSession(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	in := newUser("u1", "fox", "")
+	in.PasswordHash = "h1"
+	if _, err := s.CreateUser(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreatePasswordSession(ctx, "u1", sessionAt("s1", t0), []byte("t1"), "h1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, u, err := s.SessionUser(ctx, []byte("t1")); err != nil || u.ID != "u1" {
+		t.Fatalf("%+v, %v", u, err)
+	}
+	// The password changed since it was checked: no session.
+	if err := s.CreatePasswordSession(ctx, "u1", sessionAt("s2", t0), []byte("t2"), "old"); !errors.Is(err, foxauth.ErrNotFound) {
+		t.Fatalf("stale hash: %v", err)
+	}
+	if err := s.CreatePasswordSession(ctx, "nobody", sessionAt("s3", t0), []byte("t3"), "h1"); !errors.Is(err, foxauth.ErrNotFound) {
+		t.Fatalf("unknown user: %v", err)
+	}
+	if list, _ := s.Sessions(ctx, "u1"); len(list) != 1 {
+		t.Fatalf("sessions: %+v", list)
+	}
+}
+
 func TestChangePasswordUnknownUserEndsNothing(t *testing.T) {
 	s := newStore(t)
-	if err := s.ChangePassword(t.Context(), "nobody", "x", ""); !errors.Is(err, foxauth.ErrNotFound) {
+	if err := s.ChangePassword(t.Context(), "nobody", "", "x", ""); !errors.Is(err, foxauth.ErrNotFound) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -237,17 +315,21 @@ func TestAdminsCannotDemoteEachOther(t *testing.T) {
 				}
 				addAdmin(t, s, "a", "alice")
 				addAdmin(t, s, "b", "bob")
+				errs := make([]error, 2)
 				var wg sync.WaitGroup
-				for _, id := range []string{"a", "b"} {
+				for i, id := range []string{"a", "b"} {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						_ = s.SetRole(t.Context(), id, foxauth.RoleUser)
+						errs[i] = s.SetRole(t.Context(), id, foxauth.RoleUser)
 					}()
 				}
 				wg.Wait()
 				if n, _ := s.CountAdmins(t.Context()); n != 1 {
 					t.Fatalf("round %d: %d admins, want 1", round, n)
+				}
+				if !(errs[0] == nil && errors.Is(errs[1], foxauth.ErrLastAdmin)) && !(errs[1] == nil && errors.Is(errs[0], foxauth.ErrLastAdmin)) {
+					t.Fatalf("round %d: errors %v, %v; want one success and one ErrLastAdmin", round, errs[0], errs[1])
 				}
 			}
 		})
@@ -264,17 +346,32 @@ func TestAdminsCannotDeleteEachOther(t *testing.T) {
 			for i := range 6 {
 				addAdmin(t, s, fmt.Sprint("a", i), fmt.Sprint("admin", i))
 			}
+			errs := make([]error, 6)
 			var wg sync.WaitGroup
 			for i := range 6 {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_ = s.DeleteUser(t.Context(), fmt.Sprint("a", i))
+					errs[i] = s.DeleteUser(t.Context(), fmt.Sprint("a", i))
 				}()
 			}
 			wg.Wait()
 			if n, _ := s.CountAdmins(t.Context()); n != 1 {
 				t.Fatalf("%d admins, want 1", n)
+			}
+			deleted, refused := 0, 0
+			for _, err := range errs {
+				switch {
+				case err == nil:
+					deleted++
+				case errors.Is(err, foxauth.ErrLastAdmin):
+					refused++
+				default:
+					t.Errorf("unexpected error: %v", err)
+				}
+			}
+			if deleted != 5 || refused != 1 {
+				t.Errorf("%d deleted, %d refused; want 5 and 1", deleted, refused)
 			}
 		})
 	}

@@ -21,6 +21,22 @@ func (s *Store) CreateSession(ctx context.Context, userID string, sess foxauth.S
 	return nil
 }
 
+// CreatePasswordSession checks the hash in the INSERT itself, so no reset can fall between the
+// check and the insert.
+func (s *Store) CreatePasswordSession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passwordHash string) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO auth_sessions (id, user_id, token_hash, user_agent, created_at, last_seen, expires_at)
+		 SELECT ?, id, ?, ?, ?, ?, ? FROM auth_users WHERE id = ? AND password_hash = ?`,
+		sess.ID, tokenHash, sess.UserAgent, sess.CreatedAt.Unix(), sess.LastSeen.Unix(), sess.ExpiresAt.Unix(), userID, passwordHash)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: insert session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return foxauth.ErrNotFound
+	}
+	return nil
+}
+
 const sessionColumns = `id, user_agent, created_at, last_seen, expires_at`
 
 // sessionRow is the destination of sessionColumns, as userRow is for users.

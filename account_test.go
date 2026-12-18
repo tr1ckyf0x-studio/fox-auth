@@ -435,3 +435,113 @@ func TestSessionRoutesNeedSignIn(t *testing.T) {
 		}
 	}
 }
+
+// A reset that finishes while a password change is being prepared must not be undone by it:
+// the change was checked against the old password, which is gone.
+func TestResetDuringPasswordChangeIsNotUndone(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("fox", "")
+	attacker := env.Browser()
+	attacker.SignIn("fox")
+
+	const resetPassword = "chosen by the owner"
+	once := false
+	env.Auth.SetHash(func(p string) (string, error) {
+		if !once { // the first hash is the change's own, prepared after the old password was checked
+			once = true
+			token := env.resetToken(id)
+			if status, body, _ := env.Browser().resetPassword(token, resetPassword); status != http.StatusNoContent {
+				t.Errorf("reset answered %d %s", status, body)
+			}
+		}
+		return foxauth.HashPassword(p)
+	})
+
+	status, body, _ := attacker.changePassword(goodPassword, "the loop password")
+	wantError(t, status, body, http.StatusForbidden, "wrong_password")
+
+	fresh := env.Browser()
+	if status, _, _ := fresh.PostLogin("fox", "the loop password"); status != http.StatusUnauthorized {
+		t.Errorf("the loop's password works: %d", status)
+	}
+	if status, _, _ := fresh.PostLogin("fox", resetPassword); status != http.StatusOK {
+		t.Errorf("the reset's password answered %d", status)
+	}
+}
+
+// A sign-in that checked the old password before a reset must not leave a live session.
+func TestResetDuringSignInLeavesNoSession(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("fox", "")
+	once := false
+	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) {
+		ok, outdated, err := foxauth.VerifyPassword(hash, password)
+		if !once {
+			once = true
+			token := env.resetToken(id)
+			if status, body, _ := env.Browser().resetPassword(token, newPassword); status != http.StatusNoContent {
+				t.Errorf("reset answered %d %s", status, body)
+			}
+		}
+		return ok, outdated, err
+	})
+
+	status, body, hdr := env.Browser().PostLogin("fox", goodPassword)
+	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
+	if len(hdr.Values("Set-Cookie")) != 0 {
+		t.Error("a cookie was set")
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 0 {
+		t.Fatalf("%d sessions exist", n)
+	}
+}
+
+// The same when the sign-in also rehashes an outdated hash: the rehash finds the hash replaced.
+func TestResetDuringSignInWithOutdatedHash(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.addUserWithHash("fox", "", goodHash())
+	once := false
+	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) {
+		ok, _, err := foxauth.VerifyPassword(hash, password)
+		if !once {
+			once = true
+			token := env.resetToken(id)
+			env.Browser().resetPassword(token, newPassword)
+		}
+		return ok, true, err // pretend the stored hash is outdated
+	})
+	status, body, _ := env.Browser().PostLogin("fox", goodPassword)
+	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 0 {
+		t.Fatalf("%d sessions exist", n)
+	}
+}
+
+func TestResetClearsTheAttemptCount(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("fox", "")
+	for range 10 {
+		env.Browser().PostLogin("fox", "wrong")
+	}
+	if status, _, _ := env.Browser().PostLogin("fox", goodPassword); status != http.StatusTooManyRequests {
+		t.Fatalf("not locked: %d", status)
+	}
+	if status, body, _ := env.Browser().resetPassword(env.resetToken(id), newPassword); status != http.StatusNoContent {
+		t.Fatalf("reset: %d %s", status, body)
+	}
+	if status, body, _ := env.Browser().PostLogin("fox", newPassword); status != http.StatusOK {
+		t.Fatalf("sign-in after the reset answered %d %s", status, body)
+	}
+}
+
+func TestChangePasswordEndsOutstandingResetLink(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("fox", "")
+	env.SignIn("fox")
+	token := env.resetToken(id)
+	if status, body, _ := env.changePassword(goodPassword, newPassword); status != http.StatusNoContent {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	status, body, _ := env.Browser().resetPassword(token, "a third long password")
+	wantError(t, status, body, http.StatusNotFound, "link_invalid")
+}

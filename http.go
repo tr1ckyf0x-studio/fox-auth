@@ -103,6 +103,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// noContent answers 204. Like writeJSON it sets no-store itself.
+func noContent(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func writeError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
 }
@@ -227,11 +233,22 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The session is bound to the hash that was verified, or to its upgrade. If a reset replaced
+	// it meanwhile, the password just checked is the old one and the sign-in fails like any other.
+	stored := hash
 	if outdated {
-		a.upgradeHash(r, user.ID, hash, req.Password)
+		var replaced bool
+		if stored, replaced = a.upgradeHash(r, user.ID, hash, req.Password); replaced {
+			writeError(w, http.StatusUnauthorized, "invalid_credentials")
+			return
+		}
 	}
 	// The new session comes first: if it cannot be made, the person stays signed in as before.
-	if err := a.startSession(w, r, user.ID); err != nil {
+	switch err := a.startPasswordSession(w, r, user.ID, stored); {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusUnauthorized, "invalid_credentials")
+		return
+	case err != nil:
 		refund()
 		a.fail(w, r, "start session", err)
 		return
@@ -322,16 +339,22 @@ func (a *Auth) userForLogin(r *http.Request, login string) (User, string, error)
 }
 
 // upgradeHash stores the password under today's parameters, but only while the stored hash is
-// still old: a password changed in the meantime wins. The sign-in has succeeded whatever
-// happens here, so a failure is only logged.
-func (a *Auth) upgradeHash(r *http.Request, userID, old, password string) {
+// still old: a password changed in the meantime wins, and then replaced is true. Otherwise it
+// returns the hash that is stored now. The sign-in has succeeded whatever else happens here, so
+// other failures are only logged and leave the old hash in place.
+func (a *Auth) upgradeHash(r *http.Request, userID, old, password string) (current string, replaced bool) {
 	hash, err := hashPassword(password)
 	if err == nil {
 		err = a.store.ReplacePasswordHash(r.Context(), userID, old, hash)
 	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: upgrade password hash", "user", userID, "error", err)
+	switch {
+	case err == nil:
+		return hash, false
+	case errors.Is(err, ErrNotFound):
+		return "", true
 	}
+	a.cfg.Logger.ErrorContext(r.Context(), "foxauth: upgrade password hash", "user", userID, "error", err)
+	return old, false
 }
 
 func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -341,8 +364,7 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	// Cleared even for a visitor: a stale cookie has no use.
 	a.clearCookie(w)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusNoContent)
+	noContent(w)
 }
 
 func (a *Auth) clearCookie(w http.ResponseWriter) {

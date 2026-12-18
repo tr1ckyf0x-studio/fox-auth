@@ -198,13 +198,17 @@ func (s *Store) PasswordHash(ctx context.Context, userID string) (string, error)
 
 // ChangePassword writes first (the update), so the transaction holds the write lock from its
 // start and needs no immediate mode from the service's DSN.
-func (s *Store) ChangePassword(ctx context.Context, userID, hash, keepSessionID string) error {
+func (s *Store) ChangePassword(ctx context.Context, userID, oldHash, newHash, keepSessionID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: change password: %w", err)
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET password_hash = ? WHERE id = ?`, hash, userID)
+	query, args := `UPDATE auth_users SET password_hash = ? WHERE id = ?`, []any{newHash, userID}
+	if oldHash != "" {
+		query, args = query+` AND password_hash = ?`, append(args, oldHash)
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: set password hash: %w", err)
 	}
@@ -213,6 +217,9 @@ func (s *Store) ChangePassword(ctx context.Context, userID, hash, keepSessionID 
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?`, userID, keepSessionID); err != nil {
 		return fmt.Errorf("foxauth/sqlite: end sessions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind = 'reset'`, userID); err != nil {
+		return fmt.Errorf("foxauth/sqlite: end reset links: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("foxauth/sqlite: change password: %w", err)

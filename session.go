@@ -156,6 +156,22 @@ func (a *Auth) RequireAdmin(next http.Handler) http.Handler {
 // startSession signs userID in: it always makes a new token, never reusing one that came
 // with the request, so a token planted in the browser beforehand is worthless.
 func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+	return a.openSession(w, r, func(s Session, tokenHash []byte) error {
+		return a.store.CreateSession(r.Context(), userID, s, tokenHash)
+	})
+}
+
+// startPasswordSession signs userID in after a password check. The session exists only while
+// passwordHash, the hash that was verified, is still stored: a reset that finished in between
+// must not leave the old password a live session. Otherwise the error is ErrNotFound.
+func (a *Auth) startPasswordSession(w http.ResponseWriter, r *http.Request, userID, passwordHash string) error {
+	return a.openSession(w, r, func(s Session, tokenHash []byte) error {
+		return a.store.CreatePasswordSession(r.Context(), userID, s, tokenHash, passwordHash)
+	})
+}
+
+// openSession makes the session and its token, stores it with create and sets the cookie.
+func (a *Auth) openSession(w http.ResponseWriter, r *http.Request, create func(Session, []byte) error) error {
 	now := a.cfg.Now()
 	a.sweepExpired(r.Context(), now)
 
@@ -167,7 +183,7 @@ func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, userID strin
 		LastSeen:  now,
 		ExpiresAt: now.Add(a.cfg.SessionTTL),
 	}
-	if err := a.store.CreateSession(r.Context(), userID, sess, hashSecret(token)); err != nil {
+	if err := create(sess, hashSecret(token)); err != nil {
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -182,7 +198,7 @@ func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, userID strin
 	return nil
 }
 
-// sweepExpired deletes expired sessions at most once an hour. It runs when someone signs in,
+// sweepExpired deletes expired sessions and tokens at most once an hour. It runs when someone signs in,
 // so there is no background goroutine to stop; a failure is logged and never blocks the sign-in.
 func (a *Auth) sweepExpired(ctx context.Context, now time.Time) {
 	a.sweepMu.Lock()
@@ -195,7 +211,7 @@ func (a *Auth) sweepExpired(ctx context.Context, now time.Time) {
 		return
 	}
 	if err := a.store.DeleteExpired(ctx, now); err != nil {
-		a.cfg.Logger.ErrorContext(ctx, "foxauth: delete expired sessions", "error", err)
+		a.cfg.Logger.ErrorContext(ctx, "foxauth: delete expired sessions and tokens", "error", err)
 	}
 }
 

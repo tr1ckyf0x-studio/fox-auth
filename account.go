@@ -78,11 +78,6 @@ func (a *Auth) handleRevokeOthers(w http.ResponseWriter, r *http.Request) {
 	noContent(w)
 }
 
-func noContent(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusNoContent)
-}
-
 // loginOf is what the user types to sign in, which is also the key of their attempt count.
 func (a *Auth) loginOf(u User) string {
 	if a.cfg.Identifier == ByEmail {
@@ -139,9 +134,10 @@ func (a *Auth) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, "hash password", err)
 		return
 	}
-	switch err := a.store.ChangePassword(r.Context(), user.ID, newHash, current.ID); {
-	case errors.Is(err, ErrNotFound):
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	// Conditional on the hash that was checked: a reset that finished meanwhile is not undone.
+	switch err := a.store.ChangePassword(r.Context(), user.ID, hash, newHash, current.ID); {
+	case errors.Is(err, ErrNotFound): // reset since, or the account is gone
+		writeError(w, http.StatusForbidden, "wrong_password")
 	case err != nil:
 		a.fail(w, r, "change password", err)
 	default:
@@ -206,12 +202,25 @@ func (a *Auth) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	a.byReset.giveBack(key) // a good token was no guess
 
 	// An empty keepSessionID: whoever had the old password is signed out everywhere.
-	switch err := a.store.ChangePassword(r.Context(), userID, hash, ""); {
+	switch err := a.store.ChangePassword(r.Context(), userID, "", hash, ""); {
 	case errors.Is(err, ErrNotFound): // deleted since the link was made
 		writeError(w, http.StatusNotFound, "link_invalid")
 	case err != nil:
 		a.fail(w, r, "reset password", err)
 	default:
+		a.clearAttempts(r.Context(), userID)
 		noContent(w)
 	}
+}
+
+// clearAttempts forgets the failed sign-ins of an account, so that a person who has just chosen a
+// new password, perhaps after locking themselves out, can use it at once. The reset has
+// succeeded either way, so a failed lookup only means the count stays.
+func (a *Auth) clearAttempts(ctx context.Context, userID string) {
+	user, err := a.store.UserByID(ctx, userID)
+	if err != nil {
+		a.cfg.Logger.ErrorContext(ctx, "foxauth: find user to clear attempts", "user", userID, "error", err)
+		return
+	}
+	a.byAccount.reset("account:" + a.accountKey(a.loginOf(user)))
 }
