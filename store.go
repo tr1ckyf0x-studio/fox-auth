@@ -23,6 +23,9 @@ type Store interface {
 	PasswordHash(ctx context.Context, userID string) (string, error)
 	// SetPasswordHash replaces the hash of an existing user; an unknown id is ErrNotFound.
 	SetPasswordHash(ctx context.Context, userID, hash string) error
+	// ReplacePasswordHash swaps old for new only while the user still has old, so a password
+	// changed meanwhile is not undone. ErrNotFound means the hash is no longer old (or no such user).
+	ReplacePasswordHash(ctx context.Context, userID, old, new string) error
 	Users(ctx context.Context) ([]User, error)
 	DeleteUser(ctx context.Context, id string) error
 	CountAdmins(ctx context.Context) (int, error)

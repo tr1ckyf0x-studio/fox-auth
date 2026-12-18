@@ -193,6 +193,17 @@ func (s *Store) SetPasswordHash(ctx context.Context, userID, hash string) error 
 	return nil
 }
 
+func (s *Store) ReplacePasswordHash(ctx context.Context, userID, old, new string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET password_hash = ? WHERE id = ? AND password_hash = ?`, new, userID, old)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: replace password hash: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return foxauth.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+userColumns+` FROM auth_users ORDER BY created_at, id`)
 	if err != nil {

@@ -95,7 +95,7 @@ func newTestAuth(t *testing.T, tweak func(*foxauth.Config)) *testEnv {
 	})
 	env.Mux.Handle("GET /private", env.Auth.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
 	env.Mux.Handle("GET /admin", env.Auth.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
-	// The service wraps everything in Middleware, so this also covers Handler's own wrapping.
+	// The service wraps everything in Middleware, and Handler wraps itself again: that must be harmless.
 	env.Mux.Handle("/api/auth/", env.Auth.Handler())
 	env.Mux.HandleFunc("POST /post", func(w http.ResponseWriter, r *http.Request) {})
 	return env

@@ -270,3 +270,23 @@ func TestSetPasswordHash(t *testing.T) {
 		t.Errorf("unknown user: %v", err)
 	}
 }
+
+func TestReplacePasswordHash(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	in := newUser("u1", "fox", "")
+	in.PasswordHash = "old"
+	if _, err := s.CreateUser(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplacePasswordHash(ctx, "u1", "old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	// The password was changed meanwhile: the stale replacement must not win.
+	if err := s.ReplacePasswordHash(ctx, "u1", "old", "stale"); !errors.Is(err, foxauth.ErrNotFound) {
+		t.Errorf("stale replace: %v", err)
+	}
+	if h, _ := s.PasswordHash(ctx, "u1"); h != "new" {
+		t.Errorf("PasswordHash = %q", h)
+	}
+}

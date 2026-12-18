@@ -54,3 +54,10 @@ func (l *limiter) Len() int {
 	defer l.mu.Unlock()
 	return len(l.entries)
 }
+
+// Route registers a visitor route the way later features do.
+func (a *Auth) Route(pattern string, h http.HandlerFunc) { a.public(pattern, h) }
+
+func (a *Auth) Fail(w http.ResponseWriter, r *http.Request, what string, err error) {
+	a.fail(w, r, what, err)
+}

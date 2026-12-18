@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +182,8 @@ func TestLoginBadRequests(t *testing.T) {
 		"not JSON":      "login=vlad",
 		"unknown field": `{"login":"a","password":"b","admin":true}`,
 		"two values":    `{"login":"a","password":"b"}{}`,
+		"stray brace":   `{"login":"a"}}`,
+		"stray bracket": `{"login":"a"}] junk`,
 		"too big":       `{"login":"a","password":"` + strings.Repeat("x", 70<<10) + `"}`,
 	} {
 		status, got, _ := env.Post("/api/auth/login", body)
@@ -199,7 +203,7 @@ func TestLoginLimitPerAccount(t *testing.T) {
 			t.Fatalf("failure %d answered %d", i+1, status)
 		}
 	}
-	env.Auth.SetVerify(foxauthVerify)
+	env.Auth.SetVerify(foxauth.VerifyPassword)
 	status, body, h := env.PostLogin("vlad", goodPassword)
 	if status != http.StatusTooManyRequests || body != `{"error":"too_many_attempts"}`+"\n" {
 		t.Fatalf("right password after 10 failures: %d %q", status, body)
@@ -218,8 +222,6 @@ func TestLoginLimitPerAccount(t *testing.T) {
 		t.Fatalf("after 15 minutes: %d %s", status, body)
 	}
 }
-
-var foxauthVerify = foxauth.VerifyPassword
 
 func TestLoginLimitCoversUnknownAccounts(t *testing.T) {
 	env := newTestAuth(t, nil)
@@ -252,7 +254,7 @@ func TestLoginLimitPerAddress(t *testing.T) {
 	}
 
 	env.Clock.Advance(15 * time.Minute)
-	env.Auth.SetVerify(foxauthVerify)
+	env.Auth.SetVerify(foxauth.VerifyPassword)
 	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
 		t.Fatalf("after 15 minutes: %d %s", status, body)
 	}
@@ -457,4 +459,105 @@ func (b *syncBuilder) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sb.String()
+}
+
+func TestRouteWildcards(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.Auth.Route("GET /things/{id}", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.PathValue("id"))
+	})
+	if status, body := env.Get("/api/auth/things/42"); status != http.StatusOK || body != "42" {
+		t.Fatalf("%d %q", status, body)
+	}
+}
+
+// Served alone, without the service's own Middleware, Handler must still know who is signed in
+// and refuse cross-site requests.
+func TestHandlerWrapsItselfInMiddleware(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.AddPasswordUser("vlad", "")
+	srv := httptest.NewServer(env.Auth.Handler())
+	t.Cleanup(srv.Close)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	do := func(method, path, body string, header ...string) (int, string) {
+		req, _ := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
+		for i := 0; i < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if status, body := do("POST", "/api/auth/login", `{"login":"vlad","password":"`+goodPassword+`"}`); status != http.StatusOK {
+		t.Fatalf("login: %d %s", status, body)
+	}
+	if status, body := do("GET", "/api/auth/me", ""); status != http.StatusOK || !strings.Contains(body, `"vlad"`) {
+		t.Fatalf("me: %d %s", status, body)
+	}
+	status, body := do("POST", "/api/auth/logout", "", "Sec-Fetch-Site", "cross-site")
+	if status != http.StatusForbidden || body != `{"error":"cross_site"}`+"\n" {
+		t.Fatalf("cross-site logout: %d %q", status, body)
+	}
+}
+
+func TestLoginRefusedByAccountKeepsTheAddressAllowance(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("anna", "")
+	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
+	for range 10 {
+		env.PostLogin("vlad", "wrong password!")
+	}
+	for range 100 { // far more than the address allowance of 30
+		if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusTooManyRequests {
+			t.Fatalf("locked account answered %d", status)
+		}
+	}
+	if status, body, _ := env.PostLogin("anna", goodPassword); status != http.StatusOK {
+		t.Fatalf("someone else behind the address: %d %s", status, body)
+	}
+}
+
+func TestLoginFaultGivesAttemptsBack(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.AddPasswordUser("vlad", "")
+	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
+	env.DB.Exec(`DROP TABLE auth_sessions`) // creating a session now fails
+	for range 15 {
+		if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusInternalServerError {
+			t.Fatalf("answered %d, want 500", status)
+		}
+	}
+}
+
+func TestLoginKeepsTheOldSessionWhenTheNewOneFails(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("vlad", "")
+	env.Login(id)
+	env.DB.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusInternalServerError {
+		t.Fatalf("answered %d, want 500", status)
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {
+		t.Fatalf("%d sessions, the old one should stay", n)
+	}
+}
+
+func TestFailAnswers500AndLogs(t *testing.T) {
+	var logs syncBuilder
+	env := newTestAuth(t, func(c *foxauth.Config) { c.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	rec := httptest.NewRecorder()
+	env.Auth.Fail(rec, httptest.NewRequest("GET", "/", nil), "do a thing", io.ErrUnexpectedEOF)
+	if rec.Code != http.StatusInternalServerError || rec.Body.String() != `{"error":"internal"}`+"\n" {
+		t.Fatalf("%d %q", rec.Code, rec.Body)
+	}
+	if !strings.Contains(logs.String(), "do a thing") || !strings.Contains(logs.String(), "unexpected EOF") {
+		t.Errorf("log: %q", logs.String())
+	}
 }

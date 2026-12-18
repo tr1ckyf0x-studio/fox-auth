@@ -20,7 +20,7 @@ const (
 // forgets everything, which is acceptable for a brake on guessing.
 type limiter struct {
 	now    func() time.Time
-	max    int
+	limit  int
 	window time.Duration
 
 	mu      sync.Mutex
@@ -32,8 +32,8 @@ type attempts struct {
 	start time.Time
 }
 
-func newLimiter(now func() time.Time, max int, window time.Duration) *limiter {
-	return &limiter{now: now, max: max, window: window, entries: make(map[string]*attempts)}
+func newLimiter(now func() time.Time, limit int, window time.Duration) *limiter {
+	return &limiter{now: now, limit: limit, window: window, entries: make(map[string]*attempts)}
 }
 
 // take counts an attempt and says whether it may go on. A refused attempt is not counted, and
@@ -56,7 +56,7 @@ func (l *limiter) take(key string) (ok bool, retryAfter time.Duration) {
 		e = &attempts{start: now}
 		l.entries[key] = e
 	}
-	if e.count >= l.max {
+	if e.count >= l.limit {
 		return false, e.start.Add(l.window).Sub(now)
 	}
 	e.count++

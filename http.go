@@ -3,6 +3,7 @@ package foxauth
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -62,7 +63,8 @@ func (a *Auth) registerRoutes() {
 func (a *Auth) dispatch(w http.ResponseWriter, r *http.Request) {
 	h, pattern := a.mux.Handler(r)
 	if pattern != "" {
-		h.ServeHTTP(w, r)
+		// ServeHTTP, not h: only it fills in the wildcards (r.PathValue) for the route.
+		a.mux.ServeHTTP(w, r)
 		return
 	}
 	// No route matched; the mux's own handler says whether it is a 404 or a 405.
@@ -89,7 +91,10 @@ func (p *statusProbe) Header() http.Header         { return p.header }
 func (p *statusProbe) Write(b []byte) (int, error) { return len(b), nil }
 func (p *statusProbe) WriteHeader(status int)      { p.status = status }
 
+// writeJSON and the 204 answers set no-store themselves, so an answer an outer Middleware
+// gives (a refused cross-site request) is not cached either.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -114,7 +119,8 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, what string, err err
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil || dec.More() {
+	// The second Decode must find the end: More() alone lets a stray "}" or "]" through.
+	if err := dec.Decode(dst); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return false
 	}
@@ -185,23 +191,20 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Both counts are taken before the password is looked at, see limiter.take. The account key
-	// is the login whether or not such an account exists, so a refusal tells nothing about it.
 	addrKey := addressKey(a.clientIP(r))
 	accountKey := "account:" + a.accountKey(req.Login)
-	var retry time.Duration
-	var ok bool
-	if ok, retry = a.byAddress.take(addrKey); ok {
-		ok, retry = a.byAccount.take(accountKey)
-	}
-	if !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int((retry+time.Second-1)/time.Second))))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
+	if !a.takeLoginAttempts(w, addrKey, accountKey) {
 		return
+	}
+	// From here on every way out gives the attempts back or spends them on purpose.
+	refund := func() {
+		a.byAddress.giveBack(addrKey)
+		a.byAccount.giveBack(accountKey)
 	}
 
 	user, hash, err := a.userForLogin(r, req.Login)
 	if err != nil {
+		refund() // a database fault is not the visitor's guess
 		a.fail(w, r, "look up user at login", err)
 		return
 	}
@@ -222,25 +225,55 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if outdated {
-		a.upgradeHash(r, user.ID, req.Password)
+		a.upgradeHash(r, user.ID, hash, req.Password)
 	}
-	// Signing in again replaces the session this browser had instead of leaving it to expire.
-	if old, ok := sessionFrom(r.Context()); ok {
-		if oldUser, ok := UserFrom(r.Context()); ok {
-			if err := a.store.DeleteSession(r.Context(), oldUser.ID, old.ID); err != nil && !errors.Is(err, ErrNotFound) {
-				a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
-			}
-		}
-	}
+	// The new session comes first: if it cannot be made, the person stays signed in as before.
 	if err := a.startSession(w, r, user.ID); err != nil {
+		refund()
 		a.fail(w, r, "start session", err)
 		return
+	}
+	// Signing in again replaces the session this browser had instead of leaving it to expire.
+	if err := a.endCurrentSession(r); err != nil {
+		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
 	}
 	// A right password was no guess: it must not eat the address's allowance (a shared office
 	// address signs many people in) and it clears the account's count.
 	a.byAccount.reset(accountKey)
 	a.byAddress.giveBack(addrKey)
 	writeJSON(w, http.StatusOK, newAPIUser(user))
+}
+
+// takeLoginAttempts counts one attempt against the address and one against the account, before
+// the password is looked at (see limiter.take). When either refuses it answers 429 and returns
+// false. The account key is the login whether or not such an account exists, so a refusal tells
+// nothing about it. An account refusal returns the address attempt: one person retrying a locked
+// account must not block everybody behind the same address.
+func (a *Auth) takeLoginAttempts(w http.ResponseWriter, addrKey, accountKey string) bool {
+	ok, retry := a.byAddress.take(addrKey)
+	if ok {
+		if ok, retry = a.byAccount.take(accountKey); !ok {
+			a.byAddress.giveBack(addrKey)
+		}
+	}
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int((retry+time.Second-1)/time.Second))))
+		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
+	}
+	return ok
+}
+
+// endCurrentSession deletes the session the request came with, if there is one.
+func (a *Auth) endCurrentSession(r *http.Request) error {
+	sess, ok := sessionFrom(r.Context())
+	if !ok {
+		return nil
+	}
+	u, _ := UserFrom(r.Context())
+	if err := a.store.DeleteSession(r.Context(), u.ID, sess.ID); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return nil
 }
 
 // accountKey is the login in the shape the account would be stored in. A login that cannot be
@@ -286,26 +319,23 @@ func (a *Auth) userForLogin(r *http.Request, login string) (User, string, error)
 	return user, hash, err
 }
 
-// upgradeHash stores the password under today's parameters. The sign-in has succeeded
-// whatever happens here, so a failure is only logged.
-func (a *Auth) upgradeHash(r *http.Request, userID, password string) {
+// upgradeHash stores the password under today's parameters, but only while the stored hash is
+// still old: a password changed in the meantime wins. The sign-in has succeeded whatever
+// happens here, so a failure is only logged.
+func (a *Auth) upgradeHash(r *http.Request, userID, old, password string) {
 	hash, err := hashPassword(password)
 	if err == nil {
-		err = a.store.SetPasswordHash(r.Context(), userID, hash)
+		err = a.store.ReplacePasswordHash(r.Context(), userID, old, hash)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: upgrade password hash", "user", userID, "error", err)
 	}
 }
 
 func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if sess, ok := sessionFrom(r.Context()); ok {
-		if u, ok := UserFrom(r.Context()); ok {
-			if err := a.store.DeleteSession(r.Context(), u.ID, sess.ID); err != nil && !errors.Is(err, ErrNotFound) {
-				a.fail(w, r, "end session", err)
-				return
-			}
-		}
+	if err := a.endCurrentSession(r); err != nil {
+		a.fail(w, r, "end session", err)
+		return
 	}
 	// Cleared even for a visitor: a stale cookie has no use.
 	http.SetCookie(w, &http.Cookie{
@@ -316,5 +346,6 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Secure:   a.secureCookie(),
 		SameSite: http.SameSiteLaxMode,
 	})
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
