@@ -13,12 +13,12 @@ not in tests and commit messages. Examples use `example.com` and the documentati
 gofmt -l .                # must print nothing
 go vet ./...
 go test -race ./...       # about 20 s
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 go mod tidy               # must change nothing
 ```
 
-CI runs the first four on GitHub's own runners. Never give this repository a self-hosted runner: anybody can
-open a pull request, and its code would run there.
+CI runs the first four on GitHub's own runners; keep the version of `govulncheck` there and here the same.
+Never give this repository a self-hosted runner: anybody can open a pull request, and its code would run there.
 
 ## Layout
 
@@ -49,7 +49,8 @@ which say who may call it, and into the tables of the README.
 - Never read or write `PRAGMA user_version`: services count their own migrations there. Ours are in
   `auth_schema`. All tables begin with `auth_`.
 - The DSN is the service's. Do not count on immediate transactions (begin each transaction with a write) or
-  on foreign keys (delete dependent rows yourself).
+  on foreign keys (delete dependent rows yourself). Only `migrate` asks for `BEGIN IMMEDIATE` itself: it must read
+  the version under the lock.
 - `sqlite/` imports no driver and cannot read a driver's errors. It writes first and asks afterwards why a
   write failed, see `CreateUser`.
 

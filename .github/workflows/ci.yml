@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false # nothing here pushes, and the code of a pull request could read them
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -25,4 +27,4 @@ jobs:
           test -z "$unformatted"
       - run: go vet ./...
       - run: go test -race ./...
-      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
