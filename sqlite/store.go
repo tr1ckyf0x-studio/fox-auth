@@ -1,0 +1,212 @@
+// Package sqlite stores foxauth's data in a SQLite database the service already owns.
+// It imports no driver: the service opens the *sql.DB with whichever one it uses.
+//
+// The library never touches PRAGMA user_version, which services use to count their own
+// migrations; its own version lives in the table auth_schema.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
+)
+
+// Options tune the store.
+type Options struct {
+	// OnRegister runs in the transaction that creates the account, so the service can store what the invite grants.
+	OnRegister func(ctx context.Context, tx *sql.Tx, u foxauth.User, inviteData json.RawMessage) error
+}
+
+// Store implements foxauth.Store.
+type Store struct {
+	db   *sql.DB
+	opts Options
+}
+
+var _ foxauth.Store = (*Store)(nil)
+
+// New applies the migrations that are missing and returns the store.
+func New(ctx context.Context, db *sql.DB, opts Options) (*Store, error) {
+	if err := migrate(ctx, db); err != nil {
+		return nil, err
+	}
+	return &Store{db: db, opts: opts}, nil
+}
+
+// migrate runs every missing migration in one transaction, so a failure leaves the
+// database as it was.
+func migrate(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: begin migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS auth_schema (version INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("foxauth/sqlite: create auth_schema: %w", err)
+	}
+	var current int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM auth_schema`).Scan(&current); err != nil {
+		return fmt.Errorf("foxauth/sqlite: read schema version: %w", err)
+	}
+	if current > len(migrations) {
+		return fmt.Errorf("foxauth/sqlite: database is at schema version %d, this library knows %d", current, len(migrations))
+	}
+	for i := current; i < len(migrations); i++ {
+		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+			return fmt.Errorf("foxauth/sqlite: migration %d: %w", i+1, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_schema (version) VALUES (?)`, i+1); err != nil {
+			return fmt.Errorf("foxauth/sqlite: record migration %d: %w", i+1, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("foxauth/sqlite: commit migration: %w", err)
+	}
+	return nil
+}
+
+const userColumns = `id, username, email, display_name, email_confirmed, password_hash <> '', role, created_at`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanUser(row scanner) (foxauth.User, error) {
+	var (
+		u         foxauth.User
+		role      string
+		createdAt int64
+	)
+	err := row.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.EmailConfirmed, &u.HasPassword, &role, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return foxauth.User{}, foxauth.ErrNotFound
+	}
+	if err != nil {
+		return foxauth.User{}, err
+	}
+	u.Role = foxauth.Role(role)
+	u.CreatedAt = time.Unix(createdAt, 0)
+	return u, nil
+}
+
+func (s *Store) userWhere(ctx context.Context, where string, arg any) (foxauth.User, error) {
+	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM auth_users WHERE `+where, arg))
+	if err != nil && !errors.Is(err, foxauth.ErrNotFound) {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: find user: %w", err)
+	}
+	return u, err
+}
+
+// CreateUser checks the unique values itself instead of decoding the driver's error,
+// since this package knows no driver. The transaction is immediate (a service's DSN
+// asks for it), so nobody can insert between the check and the insert.
+func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: begin create user: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, c := range []struct{ column, value string }{{"username", n.Username}, {"email", n.Email}} {
+		if c.value == "" {
+			continue
+		}
+		var taken bool
+		query := `SELECT EXISTS (SELECT 1 FROM auth_users WHERE ` + c.column + ` = ?)`
+		if err := tx.QueryRowContext(ctx, query, c.value).Scan(&taken); err != nil {
+			return foxauth.User{}, fmt.Errorf("foxauth/sqlite: check %s: %w", c.column, err)
+		}
+		if taken {
+			return foxauth.User{}, foxauth.ErrTaken
+		}
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO auth_users (id, username, email, display_name, email_confirmed, password_hash, role, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		n.ID, n.Username, n.Email, n.DisplayName, n.EmailConfirmed, n.PasswordHash, string(n.Role), n.CreatedAt.Unix())
+	if err != nil {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: insert user: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: commit create user: %w", err)
+	}
+
+	u := n.User
+	u.HasPassword = n.PasswordHash != ""
+	u.CreatedAt = time.Unix(u.CreatedAt.Unix(), 0) // the store keeps whole seconds
+	return u, nil
+}
+
+func (s *Store) UserByID(ctx context.Context, id string) (foxauth.User, error) {
+	return s.userWhere(ctx, `id = ?`, id)
+}
+
+func (s *Store) UserByUsername(ctx context.Context, username string) (foxauth.User, error) {
+	if username == "" { // empty means "not set", never a match
+		return foxauth.User{}, foxauth.ErrNotFound
+	}
+	return s.userWhere(ctx, `username = ?`, username)
+}
+
+func (s *Store) UserByEmail(ctx context.Context, email string) (foxauth.User, error) {
+	if email == "" {
+		return foxauth.User{}, foxauth.ErrNotFound
+	}
+	return s.userWhere(ctx, `email = ?`, email)
+}
+
+func (s *Store) PasswordHash(ctx context.Context, userID string) (string, error) {
+	var hash string
+	err := s.db.QueryRowContext(ctx, `SELECT password_hash FROM auth_users WHERE id = ?`, userID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", foxauth.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("foxauth/sqlite: read password hash: %w", err)
+	}
+	return hash, nil
+}
+
+func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+userColumns+` FROM auth_users ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("foxauth/sqlite: list users: %w", err)
+	}
+	defer rows.Close()
+	var users []foxauth.User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, fmt.Errorf("foxauth/sqlite: scan user: %w", err)
+		}
+		users = append(users, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("foxauth/sqlite: list users: %w", err)
+	}
+	return users, nil
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_users WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return foxauth.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = ?`, string(foxauth.RoleAdmin)).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("foxauth/sqlite: count admins: %w", err)
+	}
+	return n, nil
+}

@@ -1,0 +1,133 @@
+package foxauth_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
+)
+
+// stubStore satisfies Store; configuration tests never call it.
+type stubStore struct{ foxauth.Store }
+
+func TestNewRejects(t *testing.T) {
+	good := func() foxauth.Config { return foxauth.Config{PublicURL: "https://example.com"} }
+	tests := []struct {
+		name  string
+		edit  func(*foxauth.Config)
+		field string
+	}{
+		{"empty PublicURL", func(c *foxauth.Config) { c.PublicURL = "" }, "PublicURL"},
+		{"plain http", func(c *foxauth.Config) { c.PublicURL = "http://example.com" }, "PublicURL"},
+		{"path in PublicURL", func(c *foxauth.Config) { c.PublicURL = "https://example.com/app" }, "PublicURL"},
+		{"unknown Identifier", func(c *foxauth.Config) { c.Identifier = "phone" }, "Identifier"},
+		{"unknown Registration", func(c *foxauth.Config) { c.Registration = "friends" }, "Registration"},
+		{"email and open without Mailer", func(c *foxauth.Config) {
+			c.Identifier, c.Registration = foxauth.ByEmail, foxauth.Open
+		}, "Mailer"},
+		{"OIDC without Issuer", func(c *foxauth.Config) { c.OIDC = &foxauth.OIDCConfig{ClientID: "id"} }, "OIDC.Issuer"},
+		{"OIDC without ClientID", func(c *foxauth.Config) {
+			c.OIDC = &foxauth.OIDCConfig{Issuer: "https://idp.example.com"}
+		}, "OIDC.ClientID"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := good()
+			tt.edit(&cfg)
+			_, err := foxauth.New(t.Context(), cfg, stubStore{})
+			if err == nil {
+				t.Fatal("New accepted the config")
+			}
+			if !strings.Contains(err.Error(), tt.field) {
+				t.Fatalf("error %q does not name %s", err, tt.field)
+			}
+		})
+	}
+}
+
+func TestNewAcceptsLocalhostOverHTTP(t *testing.T) {
+	_, err := foxauth.New(t.Context(), foxauth.Config{PublicURL: "http://localhost:8080/"}, stubStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewDefaults(t *testing.T) {
+	cfg := foxauth.Config{
+		PublicURL: "https://example.com/",
+		OIDC:      &foxauth.OIDCConfig{Issuer: "https://idp.example.com", ClientID: "id"},
+	}
+	a, err := foxauth.New(t.Context(), cfg, stubStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := a.Config()
+
+	if got.PublicURL != "https://example.com" {
+		t.Errorf("PublicURL = %q, want the trailing slash trimmed", got.PublicURL)
+	}
+	if got.Identifier != foxauth.ByUsername || got.Registration != foxauth.Closed {
+		t.Errorf("Identifier, Registration = %q, %q", got.Identifier, got.Registration)
+	}
+	for name, pair := range map[string][2]time.Duration{
+		"SessionTTL": {got.SessionTTL, 30 * 24 * time.Hour},
+		"InviteTTL":  {got.InviteTTL, 7 * 24 * time.Hour},
+		"ResetTTL":   {got.ResetTTL, time.Hour},
+		"ConfirmTTL": {got.ConfirmTTL, 24 * time.Hour},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %v, want %v", name, pair[0], pair[1])
+		}
+	}
+	wantLinks := foxauth.Links{Invite: "/invite", Setup: "/setup", Reset: "/reset", Confirm: "/confirm", AfterLogin: "/", LoginError: "/login"}
+	if got.Links != wantLinks {
+		t.Errorf("Links = %+v, want %+v", got.Links, wantLinks)
+	}
+	if got.OIDC.GroupsClaim != "groups" || strings.Join(got.OIDC.Scopes, " ") != "openid profile email" {
+		t.Errorf("OIDC = %+v", got.OIDC)
+	}
+	if got.Logger == nil || got.Now == nil {
+		t.Error("Logger and Now must be filled in")
+	}
+	if cfg.OIDC.GroupsClaim != "" {
+		t.Error("New changed the caller's OIDCConfig")
+	}
+}
+
+func TestNewKeepsGivenValues(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	cfg := foxauth.Config{
+		PublicURL:  "https://example.com",
+		SessionTTL: time.Minute,
+		Links:      foxauth.Links{Reset: "/forgot"},
+		Now:        func() time.Time { return now },
+	}
+	a, err := foxauth.New(t.Context(), cfg, stubStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := a.Config()
+	if got.SessionTTL != time.Minute || got.Links.Reset != "/forgot" || got.Links.Invite != "/invite" {
+		t.Errorf("config = %+v", got)
+	}
+	if !got.Now().Equal(now) {
+		t.Error("Now was replaced")
+	}
+}
+
+func TestSecrets(t *testing.T) {
+	if len(foxauth.NewID()) != 22 || len(foxauth.NewSecret()) != 43 { // 16 and 32 bytes, unpadded base64
+		t.Error("unexpected id or secret length")
+	}
+	if foxauth.NewSecret() == foxauth.NewSecret() {
+		t.Error("secrets repeat")
+	}
+	s := "secret"
+	if h := foxauth.HashSecret(s); h == s || h != foxauth.HashSecret(s) {
+		t.Errorf("hash = %q", h)
+	}
+	if got := foxauth.FragmentLink("https://example.com", "/reset", "abc"); got != "https://example.com/reset#token=abc" {
+		t.Errorf("link = %q", got)
+	}
+}
