@@ -1,6 +1,12 @@
 package foxauth
 
-import "time"
+import (
+	"errors"
+	"net/mail"
+	"regexp"
+	"strings"
+	"time"
+)
 
 // Identifier is what a person types, besides the password, to sign in.
 type Identifier string
@@ -41,4 +47,31 @@ type User struct {
 type NewUser struct {
 	User
 	PasswordHash string
+}
+
+var (
+	ErrInvalidUsername = errors.New("foxauth: invalid username")
+	ErrInvalidEmail    = errors.New("foxauth: invalid email")
+)
+
+var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,31}$`)
+
+// normalizeUsername lower-cases and trims a username and checks its shape.
+func normalizeUsername(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if !usernamePattern.MatchString(s) {
+		return "", ErrInvalidUsername
+	}
+	return s, nil
+}
+
+// normalizeEmail lower-cases and trims an address. Only a bare address is
+// accepted: "Name <a@b>" is a different thing from what a sign-up form asks for.
+func normalizeEmail(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	addr, err := mail.ParseAddress(s)
+	if err != nil || addr.Name != "" || addr.Address != s || len(s) > 254 {
+		return "", ErrInvalidEmail
+	}
+	return strings.ToLower(s), nil
 }

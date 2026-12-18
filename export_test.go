@@ -11,3 +11,11 @@ var (
 )
 
 var FragmentLink = fragmentLink
+
+var (
+	NormalizeUsername = normalizeUsername
+	NormalizeEmail    = normalizeEmail
+	CheckPolicy       = checkPolicy
+	HashPassword      = hashPassword
+	VerifyPassword    = verifyPassword
+)
