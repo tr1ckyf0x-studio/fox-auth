@@ -75,22 +75,35 @@ const userColumns = `id, username, email, display_name, email_confirmed, passwor
 
 type scanner interface{ Scan(dest ...any) error }
 
+// userRow is the destination of userColumns, whether the user is read alone or joined to a session.
+type userRow struct {
+	u         foxauth.User
+	role      string
+	createdAt int64
+}
+
+func (r *userRow) dest() []any {
+	u := &r.u
+	return []any{&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.EmailConfirmed, &u.HasPassword, &r.role, &r.createdAt}
+}
+
+func (r *userRow) user() foxauth.User {
+	u := r.u
+	u.Role = foxauth.Role(r.role)
+	u.CreatedAt = time.Unix(r.createdAt, 0)
+	return u
+}
+
 func scanUser(row scanner) (foxauth.User, error) {
-	var (
-		u         foxauth.User
-		role      string
-		createdAt int64
-	)
-	err := row.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.EmailConfirmed, &u.HasPassword, &role, &createdAt)
+	var r userRow
+	err := row.Scan(r.dest()...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return foxauth.User{}, foxauth.ErrNotFound
 	}
 	if err != nil {
 		return foxauth.User{}, err
 	}
-	u.Role = foxauth.Role(role)
-	u.CreatedAt = time.Unix(createdAt, 0)
-	return u, nil
+	return r.user(), nil
 }
 
 func (s *Store) userWhere(ctx context.Context, where string, arg any) (foxauth.User, error) {
@@ -188,10 +201,34 @@ func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 	return users, nil
 }
 
+// DeleteUser removes the sessions itself, in the same transaction: the service's DSN may
+// have foreign keys off, and then the cascade would never run.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_users WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, id); err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user's sessions: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM auth_users WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return foxauth.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(role), userID)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: set role: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return foxauth.ErrNotFound

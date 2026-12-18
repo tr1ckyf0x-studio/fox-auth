@@ -1,0 +1,192 @@
+package foxauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Session is one signed-in browser.
+type Session struct {
+	ID, UserAgent                  string
+	CreatedAt, LastSeen, ExpiresAt time.Time
+	Current                        bool // set when listing, for the session making the request
+}
+
+const (
+	// The cookie deliberately outlives the session (400 days is the longest a browser keeps one):
+	// a front end that renders on its own server drops renewed cookies, so the server, not
+	// the cookie, decides when a session ends.
+	cookieMaxAge = 400 * 24 * time.Hour
+	// Using a session writes to the database at most this often.
+	touchEvery = 24 * time.Hour
+	// Expired sessions are deleted at most this often, when someone signs in.
+	sweepEvery = time.Hour
+
+	maxUserAgent = 256
+)
+
+type userKey struct{}
+
+// UserFrom returns the user the request was made by, if Middleware found one.
+func UserFrom(ctx context.Context) (User, bool) {
+	u, ok := ctx.Value(userKey{}).(User)
+	return u, ok
+}
+
+// cookieName: the __Host- prefix makes browsers refuse a cookie that was set from
+// a subdomain or without Secure, but it requires HTTPS, so plain-HTTP localhost goes without.
+func (a *Auth) cookieName() string {
+	if a.secureCookie() {
+		return "__Host-foxauth"
+	}
+	return "foxauth"
+}
+
+func (a *Auth) secureCookie() bool { return strings.HasPrefix(a.cfg.PublicURL, "https://") }
+
+// tokenHash is what the store keeps in place of a session token.
+func tokenHash(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
+}
+
+// Middleware puts the signed-in user, if there is one, into the request context.
+// A missing, malformed or expired cookie is simply a visitor. It also refuses
+// cross-site requests that change something, so wrap every route with it.
+func (a *Auth) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := a.csrf.Check(r); err != nil {
+			writeError(w, http.StatusForbidden, "cross_site")
+			return
+		}
+		user, ok, err := a.userFromCookie(r)
+		if err != nil {
+			// Neither "signed in" nor "a visitor" is a safe guess when the store is down.
+			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: load session", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		if ok {
+			r = r.WithContext(context.WithValue(r.Context(), userKey{}, user))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// userFromCookie loads the user with the session on every request, so a deleted account
+// or a changed role takes effect at once.
+func (a *Auth) userFromCookie(r *http.Request) (User, bool, error) {
+	c, err := r.Cookie(a.cookieName())
+	if err != nil || c.Value == "" {
+		return User{}, false, nil
+	}
+	sess, user, err := a.store.SessionUser(r.Context(), tokenHash(c.Value))
+	if errors.Is(err, ErrNotFound) {
+		return User{}, false, nil
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+
+	now := a.cfg.Now()
+	if !now.Before(sess.ExpiresAt) {
+		return User{}, false, nil
+	}
+	if now.Sub(sess.LastSeen) >= touchEvery {
+		// The session is valid either way, so a failed write is only worth a log line.
+		if err := a.store.TouchSession(r.Context(), sess.ID, now, now.Add(a.cfg.SessionTTL)); err != nil {
+			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: touch session", "error", err)
+		}
+	}
+	return user, true, nil
+}
+
+// RequireUser answers 401 unless a user is signed in. Use it inside Middleware.
+func (a *Auth) RequireUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := UserFrom(r.Context()); !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireAdmin answers 401 to visitors and 403 to users who are not admins.
+func (a *Auth) RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, ok := UserFrom(r.Context())
+		switch {
+		case !ok:
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case u.Role != RoleAdmin:
+			writeError(w, http.StatusForbidden, "forbidden")
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// startSession signs userID in: it always makes a new token, never reusing one that came
+// with the request, so a token planted in the browser beforehand is worthless.
+func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+	now := a.cfg.Now()
+	a.sweepExpired(r.Context(), now)
+
+	token := newSecret()
+	sess := Session{
+		ID:        newID(),
+		UserAgent: truncateUserAgent(r.UserAgent()),
+		CreatedAt: now,
+		LastSeen:  now,
+		ExpiresAt: now.Add(a.cfg.SessionTTL),
+	}
+	if err := a.store.CreateSession(r.Context(), userID, sess, tokenHash(token)); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     a.cookieName(),
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(cookieMaxAge / time.Second),
+		HttpOnly: true,
+		Secure:   a.secureCookie(),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+// sweepExpired deletes expired sessions at most once an hour. It runs when someone signs in,
+// so there is no background goroutine to stop; a failure is logged and never blocks the sign-in.
+func (a *Auth) sweepExpired(ctx context.Context, now time.Time) {
+	a.sweepMu.Lock()
+	due := now.Sub(a.lastSweep) >= sweepEvery
+	if due {
+		a.lastSweep = now
+	}
+	a.sweepMu.Unlock()
+	if !due {
+		return
+	}
+	if err := a.store.DeleteExpired(ctx, now); err != nil {
+		a.cfg.Logger.ErrorContext(ctx, "foxauth: delete expired sessions", "error", err)
+	}
+}
+
+func truncateUserAgent(s string) string {
+	if len(s) > maxUserAgent {
+		s = s[:maxUserAgent]
+	}
+	return strings.ToValidUTF8(s, "") // the cut may have split a character
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
+}

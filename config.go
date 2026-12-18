@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,6 +51,10 @@ type Mailer interface {
 type Auth struct {
 	cfg   Config
 	store Store
+	csrf  *http.CrossOriginProtection
+
+	sweepMu   sync.Mutex
+	lastSweep time.Time // when expired sessions were last deleted
 }
 
 // New checks cfg, fills in the defaults and returns the Auth.
@@ -59,7 +65,13 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	return &Auth{cfg: cfg, store: store}, nil
+	// Behind a front-end server the Host header may not be the public one, so the public
+	// origin is trusted explicitly.
+	csrf := http.NewCrossOriginProtection()
+	if err := csrf.AddTrustedOrigin(cfg.PublicURL); err != nil {
+		return nil, fmt.Errorf("foxauth: PublicURL as a trusted origin: %w", err)
+	}
+	return &Auth{cfg: cfg, store: store, csrf: csrf}, nil
 }
 
 // normalize works on its own copy of the config, so the caller's value is never changed.
