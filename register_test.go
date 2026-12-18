@@ -184,7 +184,7 @@ func TestRegisterStoresCleanedValues(t *testing.T) {
 }
 
 func TestRegisterByEmail(t *testing.T) {
-	env := newTestAuth(t, func(c *foxauth.Config) { c.Registration = foxauth.InviteOnly; c.Identifier = foxauth.ByEmail })
+	env := newTestAuth(t, func(c *foxauth.Config) { inviteByEmail(c); c.Mailer = nil })
 	_, token := env.newInvite(foxauth.NewInvite{})
 
 	status, body, _ := env.Register(map[string]string{"token": token, "username": "fox", "email": "a@example.com", "password": goodPassword})

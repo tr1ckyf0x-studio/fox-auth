@@ -88,6 +88,10 @@ func (in NewInvite) check() error {
 // that has just been installed. It returns "" once an admin exists. A new link replaces the
 // previous one. Setup links are accepted even when registration is Closed, and they are
 // refused again at registration if an admin has appeared since.
+//
+// Where people sign in by email and there is a Mailer, the admin's account exists only once its
+// address is confirmed, like any other. The first admin therefore needs letters that arrive; if
+// none comes, the log says why.
 func (a *Auth) SetupLink(ctx context.Context) (string, error) {
 	admins, err := a.store.CountAdmins(ctx)
 	if err != nil {
@@ -113,12 +117,20 @@ func (a *Auth) usable(ctx context.Context, inv *Invite) (bool, error) {
 	return true, nil
 }
 
-// inviteByToken finds the invite a token belongs to: nil for an empty or unknown token.
-func (a *Auth) inviteByToken(ctx context.Context, token string) (*Invite, error) {
+// inviteHash is the hash of an invite's token, or nil for an empty one: no invite at all.
+func inviteHash(token string) []byte {
 	if token == "" {
+		return nil
+	}
+	return hashSecret(token)
+}
+
+// inviteByHash finds an invite by the hash of its token: nil for a nil or unknown hash.
+func (a *Auth) inviteByHash(ctx context.Context, hash []byte) (*Invite, error) {
+	if hash == nil {
 		return nil, nil
 	}
-	inv, err := a.store.InviteByHash(ctx, hashSecret(token))
+	inv, err := a.store.InviteByHash(ctx, hash)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -181,10 +193,11 @@ func (a *Auth) handleInviteCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Looking is not using: the invite stays as it was.
-	inv, err := a.inviteByToken(r.Context(), req.Token)
+	hash := inviteHash(req.Token)
+	inv, err := a.inviteByHash(r.Context(), hash)
 	usable := false
 	if err == nil {
-		if _, refused := a.modeRefusal(req.Token, inv); refused == "" {
+		if _, refused := a.modeRefusal(hash, inv); refused == "" {
 			usable, err = a.usable(r.Context(), inv)
 		}
 	}

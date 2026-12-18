@@ -234,6 +234,14 @@ type countingStore struct {
 	foxauth.Store
 	touches, expiredSweeps atomic.Int32
 	failSessionUser        atomic.Bool
+	beforeRegister         func() // if set, runs just before Register, for what may happen in between
+}
+
+func (s *countingStore) Register(ctx context.Context, u foxauth.NewUser, inviteHash []byte) (foxauth.User, error) {
+	if s.beforeRegister != nil {
+		s.beforeRegister()
+	}
+	return s.Store.Register(ctx, u, inviteHash)
 }
 
 func (s *countingStore) TouchSession(ctx context.Context, id string, lastSeen, expiresAt time.Time) error {

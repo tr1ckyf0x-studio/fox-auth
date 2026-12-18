@@ -37,6 +37,7 @@ func (e takenError) Is(target error) bool { return target == ErrTaken }
 // Whoever confirms an email address gets it. When an address becomes confirmed (ConfirmEmail, or
 // CreateUser and Register with EmailConfirmed), the same transaction clears it from another
 // account that never confirmed it; that account keeps everything else, its sessions included.
+// With a Mailer no such address is stored, so it can only date from a time without one.
 // An address another account has confirmed is ErrEmailTaken.
 type Store interface {
 	CreateUser(ctx context.Context, u NewUser) (User, error)

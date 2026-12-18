@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,10 @@ const confirmEmailBody = `{"status":"confirm_email"}` + "\n"
 // openByEmail is the mode in which anybody may register with an address they can confirm.
 func openByEmail(c *foxauth.Config) {
 	c.Registration, c.Identifier = foxauth.Open, foxauth.ByEmail
+}
+
+func inviteByEmail(c *foxauth.Config) {
+	c.Registration, c.Identifier = foxauth.InviteOnly, foxauth.ByEmail
 }
 
 func byEmail(c *foxauth.Config) { c.Identifier = foxauth.ByEmail }
@@ -65,10 +70,16 @@ func (e *testEnv) confirm(token string) (int, string, http.Header) {
 	return e.postJSON("/api/auth/email/confirm", map[string]string{"token": token})
 }
 
-// registerByEmail registers in the open-by-email mode and checks the one answer it always gives.
+// registerByEmail registers without an invite and checks the one answer that always gets.
 func (e *testEnv) registerByEmail(email string) {
 	e.t.Helper()
-	status, body, hdr := e.Register(map[string]string{"email": email, "password": goodPassword})
+	e.registerPending("", email, goodPassword)
+}
+
+// registerPending registers where an address has to be confirmed first. token may be empty.
+func (e *testEnv) registerPending(token, email, password string) {
+	e.t.Helper()
+	status, body, hdr := e.Register(map[string]string{"token": token, "email": email, "password": password})
 	if status != http.StatusAccepted || body != confirmEmailBody {
 		e.t.Fatalf("registration answered %d %s", status, body)
 	}
@@ -394,33 +405,253 @@ func TestUnconfirmedDoesNotBlockOwner(t *testing.T) {
 	wantError(t, status, body, http.StatusNotFound, "link_invalid")
 }
 
-// With an invite or a setup link the link itself is the permission, so the account exists at once.
-func TestOpenEmailRegistrationWithALink(t *testing.T) {
-	env := newTestAuth(t, openByEmail)
-	setup, err := env.Auth.SetupLink(t.Context())
+// An invite or a setup link permits a registration, but the address still has to be confirmed
+// before there is an account. The invite waits with it and is used only then.
+func TestInvitedRegistrationWaitsForTheAddress(t *testing.T) {
+	var data []string
+	opts := sqlite.Options{OnRegister: func(_ context.Context, _ *sql.Tx, _ foxauth.User, inviteData json.RawMessage) error {
+		data = append(data, string(inviteData))
+		return nil
+	}}
+	env := newTestAuthWith(t, inviteByEmail, opts, "&_txlock=immediate")
+	inv, invite := env.newInvite(foxauth.NewInvite{Role: foxauth.RoleAdmin, Data: json.RawMessage(`{"team":"red"}`)})
+
+	env.registerPending(invite, "fox@example.com", goodPassword)
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 || len(data) != 0 {
+		t.Fatalf("%d accounts and %d OnRegister calls before the address is confirmed", n, len(data))
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != 0 {
+		t.Fatal("the invite is used before the address is confirmed")
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_tokens WHERE instr(data, ?) > 0`, invite); n != 0 {
+		t.Error("the invite's secret is stored")
+	}
+	status, body, _ := env.PostLogin("fox@example.com", goodPassword)
+	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
+
+	token := tokenIn(t, env.Letter("fox@example.com"), "/confirm")
+	env.wantConfirm(token, "registered")
+	status, body, _ = env.PostLogin("fox@example.com", goodPassword)
+	if status != http.StatusOK || !strings.Contains(body, `"role":"admin"`) || !strings.Contains(body, `"email_confirmed":true`) {
+		t.Fatalf("sign-in: %d %s", status, body)
+	}
+	if !slices.Equal(data, []string{`{"team":"red"}`}) {
+		t.Errorf("OnRegister got %q", data)
+	}
+	u, err := env.Store.UserByEmail(t.Context(), "fox@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE id = ? AND used_by = ? AND used_at <> 0`, inv.ID, u.ID); n != 1 {
+		t.Error("the invite does not say who used it")
+	}
+	status, body, _ = env.confirm(token)
+	wantError(t, status, body, http.StatusNotFound, "link_invalid")
+}
+
+func TestInvitedRegistrationIsCheckedAtOnce(t *testing.T) {
+	env := newTestAuth(t, inviteByEmail)
 	_, invite := env.newInvite(foxauth.NewInvite{})
-	for email, c := range map[string]struct{ token, role string }{
-		"boss@example.com": {tokenOf(t, setup), "admin"},
-		"fox@example.com":  {invite, "user"},
+	for _, c := range []struct {
+		token, email string
+		status       int
+		code         string
+	}{
+		{"", "fox@example.com", http.StatusForbidden, "invite_required"},
+		{"nonsense", "fox@example.com", http.StatusNotFound, "invite_invalid"},
+		{invite, "nope", http.StatusBadRequest, "invalid_email"},
 	} {
-		b := env.Browser()
-		status, body, _ := b.Register(map[string]string{"token": c.token, "email": email, "password": goodPassword})
-		if status != http.StatusCreated || !strings.Contains(body, `"role":"`+c.role+`"`) || !strings.Contains(body, `"email_confirmed":false`) {
-			t.Fatalf("%s: %d %s", email, status, body)
-		}
-		b.wantMe(http.StatusOK)
-		env.wantConfirm(tokenIn(t, env.Letter(email), "/confirm"), "confirmed")
-		if _, body := b.Get("/api/auth/me"); !strings.Contains(body, `"email_confirmed":true`) {
-			t.Errorf("after confirming: %s", body)
+		status, body, _ := env.Register(map[string]string{"token": c.token, "email": c.email, "password": goodPassword})
+		wantError(t, status, body, c.status, c.code)
+	}
+	env.wantNoLetters()
+}
+
+func TestTwoPendingRegistrationsOnOneInvite(t *testing.T) {
+	env := newTestAuth(t, inviteByEmail)
+	_, invite := env.newInvite(foxauth.NewInvite{})
+	env.registerPending(invite, "one@example.com", goodPassword)
+	one := tokenIn(t, env.Letter("one@example.com"), "/confirm")
+	env.registerPending(invite, "two@example.com", goodPassword)
+	two := tokenIn(t, env.Letter("two@example.com"), "/confirm")
+
+	env.wantConfirm(two, "registered")
+	status, body, _ := env.confirm(one)
+	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 1 {
+		t.Errorf("%d accounts, want 1", n)
+	}
+}
+
+func TestPendingRegistrationsRaceForOneInvite(t *testing.T) {
+	for name, dsn := range map[string]string{"immediate": "&_txlock=immediate", "deferred": ""} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestAuthWith(t, inviteByEmail, sqlite.Options{}, dsn)
+			_, invite := env.newInvite(foxauth.NewInvite{})
+			const racers = 8
+			tokens := make([]string, racers)
+			for i := range tokens {
+				email := fmt.Sprintf("racer%d@example.com", i)
+				env.registerPending(invite, email, goodPassword)
+				tokens[i] = tokenIn(t, env.Letter(email), "/confirm")
+			}
+			statuses := make([]int, racers)
+			var wg sync.WaitGroup
+			for i, token := range tokens {
+				wg.Go(func() {
+					statuses[i] = postWithoutJar(t, env, "/api/auth/email/confirm", fmt.Sprintf(`{"token":%q}`, token))
+				})
+			}
+			wg.Wait()
+			slices.Sort(statuses)
+			if statuses[0] != http.StatusOK || statuses[1] != http.StatusNotFound || statuses[racers-1] != http.StatusNotFound {
+				t.Errorf("answers %v, want one 200 and the rest 404", statuses)
+			}
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 1 {
+				t.Errorf("%d accounts, want 1", n)
+			}
+		})
+	}
+}
+
+func TestInviteGoneBeforeConfirming(t *testing.T) {
+	for name, lose := range map[string]func(*testEnv, foxauth.Invite){
+		"revoked": func(env *testEnv, inv foxauth.Invite) {
+			if err := env.Store.RevokeInvite(t.Context(), inv.ID); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"expired": func(env *testEnv, _ foxauth.Invite) { env.Clock.Advance(time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestAuth(t, inviteByEmail)
+			inv, invite := env.newInvite(foxauth.NewInvite{})
+			env.Clock.Advance(7*24*time.Hour - time.Hour) // the invite has an hour left, the letter a day
+			env.registerPending(invite, "fox@example.com", goodPassword)
+			token := tokenIn(t, env.Letter("fox@example.com"), "/confirm")
+			lose(env, inv)
+			status, body, _ := env.confirm(token)
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 {
+				t.Errorf("%d accounts", n)
+			}
+		})
+	}
+}
+
+// The invite is revoked after the confirmation has looked at it and before it is used.
+func TestInviteGoneWhileConfirming(t *testing.T) {
+	env := newTestAuth(t, inviteByEmail)
+	inv, invite := env.newInvite(foxauth.NewInvite{})
+	env.registerPending(invite, "fox@example.com", goodPassword)
+	env.Store.beforeRegister = func() {
+		if err := env.Store.RevokeInvite(t.Context(), inv.ID); err != nil {
+			t.Error(err)
 		}
 	}
-	status, body, _ := env.Register(map[string]string{"token": "nonsense", "email": "x@example.com", "password": goodPassword})
+	status, body, _ := env.confirm(tokenIn(t, env.Letter("fox@example.com"), "/confirm"))
 	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
 }
 
+func TestSetupLinkByEmail(t *testing.T) {
+	for _, mode := range []foxauth.Registration{foxauth.Open, foxauth.InviteOnly, foxauth.Closed} {
+		t.Run(string(mode), func(t *testing.T) {
+			pending := func() (*testEnv, string) {
+				env := newTestAuth(t, func(c *foxauth.Config) { byEmail(c); c.Registration = mode })
+				link, err := env.Auth.SetupLink(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				env.registerPending(tokenOf(t, link), "boss@example.com", goodPassword)
+				return env, tokenIn(t, env.Letter("boss@example.com"), "/confirm")
+			}
+
+			env, token := pending()
+			env.wantConfirm(token, "registered")
+			status, body, _ := env.PostLogin("boss@example.com", goodPassword)
+			if status != http.StatusOK || !strings.Contains(body, `"role":"admin"`) {
+				t.Fatalf("sign-in: %d %s", status, body)
+			}
+
+			env, token = pending()
+			env.AddUser("admin", foxauth.RoleAdmin)
+			status, body, _ = env.confirm(token)
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+
+			env, token = pending()
+			if _, err := env.Auth.SetupLink(t.Context()); err != nil { // replaces the first one
+				t.Fatal(err)
+			}
+			status, body, _ = env.confirm(token)
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+		})
+	}
+}
+
+// A stranger registers with the address of somebody whose own invited registration waits. Each
+// letter makes only the account of its own registration, and only one of them can.
+func TestStrangerAndInvitedOwnerBothPending(t *testing.T) {
+	const strangersPassword = "password of a stranger"
+	for _, ownerFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owner first %v", ownerFirst), func(t *testing.T) {
+			env := newTestAuth(t, openByEmail)
+			_, invite := env.newInvite(foxauth.NewInvite{Role: foxauth.RoleAdmin})
+			env.registerPending(invite, "owner@example.com", goodPassword)
+			owner := tokenIn(t, env.Letter("owner@example.com"), "/confirm")
+			env.registerPending("", "owner@example.com", strangersPassword)
+			stranger := tokenIn(t, env.Letter("owner@example.com"), "/confirm")
+
+			first, second := owner, stranger
+			right, wrong, role := goodPassword, strangersPassword, "admin"
+			if !ownerFirst {
+				first, second = stranger, owner
+				right, wrong, role = strangersPassword, goodPassword, "user"
+			}
+			env.wantConfirm(first, "registered")
+			status, body, _ := env.confirm(second)
+			wantError(t, status, body, http.StatusConflict, "email_taken")
+
+			if status, _, _ := env.PostLogin("owner@example.com", wrong); status != http.StatusUnauthorized {
+				t.Errorf("the other registration's password: %d", status)
+			}
+			status, body, _ = env.PostLogin("owner@example.com", right)
+			if status != http.StatusOK || !strings.Contains(body, `"role":"`+role+`"`) {
+				t.Errorf("the confirmed registration's password: %d %s", status, body)
+			}
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); (n == 1) != ownerFirst {
+				t.Errorf("%d invites used", n)
+			}
+		})
+	}
+}
+
+func TestInvitedRegistrationOfATakenAddress(t *testing.T) {
+	env := newTestAuth(t, inviteByEmail)
+	env.addEmailUser("", "fox@example.com", true)
+	_, invite := env.newInvite(foxauth.NewInvite{})
+	env.registerPending(invite, "fox@example.com", newPassword)
+	if link := linkIn(t, env.Letter("fox@example.com")); link != "http://localhost/login" {
+		t.Errorf("the letter links to %q", link)
+	}
+	env.registerPending(invite, "cat@example.com", goodPassword) // the invite is not used up
+	env.wantConfirm(tokenIn(t, env.Letter("cat@example.com"), "/confirm"), "registered")
+}
+
+// As without letters: an invited registration is no guess, one without an invite stays counted.
+func TestPendingRegistrationsAndTheAllowance(t *testing.T) {
+	env := newTestAuth(t, openByEmail)
+	_, invite := env.newInvite(foxauth.NewInvite{})
+	for i := range 32 {
+		env.registerPending(invite, fmt.Sprintf("invited%d@example.com", i), goodPassword)
+	}
+	for i := range 30 {
+		env.registerByEmail(fmt.Sprintf("user%d@example.com", i))
+	}
+	status, body, _ := env.Register(map[string]string{"email": "more@example.com", "password": goodPassword})
+	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+}
+
+// Without a mailer nothing can be confirmed, so the invite is enough for an account.
 func TestInviteEmailRegistration(t *testing.T) {
 	env := newTestAuth(t, func(c *foxauth.Config) {
 		c.Registration, c.Identifier, c.Mailer = foxauth.InviteOnly, foxauth.ByEmail, nil
@@ -463,36 +694,75 @@ func TestUsernameRegistrationWithEmail(t *testing.T) {
 	env.wantNoLetters()
 }
 
-func TestPendingRegistrationDiesWithTheMode(t *testing.T) {
-	env := newTestAuth(t, openByEmail)
-	env.registerByEmail("fox@example.com")
-	token := tokenIn(t, env.Letter("fox@example.com"), "/confirm")
+// The service may be restarted with other settings while a registration waits. It is completed
+// only if it would still be accepted.
+func TestPendingRegistrationNeedsTheModeOfToday(t *testing.T) {
+	type config = func(*foxauth.Config)
+	closed := func(c *foxauth.Config) { c.Registration, c.Identifier = foxauth.Closed, foxauth.ByEmail }
+	byUsername := func(c *foxauth.Config) { c.Registration = foxauth.Open }
+	for _, c := range []struct {
+		name          string
+		before, after config
+		invited       bool
+		works         bool
+	}{
+		{"open, then closed", openByEmail, closed, false, false},
+		{"open, then by invite", openByEmail, inviteByEmail, false, false},
+		{"open, then by username", openByEmail, byUsername, false, false},
+		{"invited, then closed", inviteByEmail, closed, true, false},
+		{"invited, then open", inviteByEmail, openByEmail, true, true},
+		{"invited while open, then by invite", openByEmail, inviteByEmail, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := newTestAuth(t, c.before)
+			invite := ""
+			if c.invited {
+				_, invite = env.newInvite(foxauth.NewInvite{})
+			}
+			env.registerPending(invite, "fox@example.com", goodPassword)
+			token := tokenIn(t, env.Letter("fox@example.com"), "/confirm")
 
-	// The service is restarted with registration closed, on the same database.
-	closed, err := foxauth.New(t.Context(), foxauth.Config{
-		PublicURL: "http://localhost", Identifier: foxauth.ByEmail, Mailer: env.Mailer, Now: env.Clock.Now,
-	}, env.Store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := httptest.NewRecorder()
-	closed.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/email/confirm", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token))))
-	wantError(t, rec.Code, rec.Body.String(), http.StatusNotFound, "link_invalid")
-	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 {
-		t.Errorf("%d accounts", n)
+			cfg := foxauth.Config{PublicURL: "http://localhost", Mailer: env.Mailer, Now: env.Clock.Now}
+			c.after(&cfg)
+			restarted, err := foxauth.New(t.Context(), cfg, env.Store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			restarted.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/email/confirm", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token))))
+			accounts := env.QueryInt(`SELECT COUNT(*) FROM auth_users`)
+			if c.works {
+				if rec.Code != http.StatusOK || accounts != 1 {
+					t.Errorf("answered %d %s, %d accounts", rec.Code, rec.Body, accounts)
+				}
+				return
+			}
+			wantError(t, rec.Code, rec.Body.String(), http.StatusNotFound, "link_invalid")
+			if accounts != 0 {
+				t.Errorf("%d accounts", accounts)
+			}
+		})
 	}
 }
 
 func TestOnRegisterErrorAtConfirmationIsInternal(t *testing.T) {
-	opts := sqlite.Options{OnRegister: func(context.Context, *sql.Tx, foxauth.User, json.RawMessage) error {
-		return fmt.Errorf("hook says: %w", foxauth.ErrEmailTaken)
-	}}
-	env := newTestAuthWith(t, openByEmail, opts, "&_txlock=immediate")
-	env.registerByEmail("fox@example.com")
-	status, body, _ := env.confirm(tokenIn(t, env.Letter("fox@example.com"), "/confirm"))
-	wantError(t, status, body, http.StatusInternalServerError, "internal")
-	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 {
-		t.Errorf("%d accounts", n)
+	for _, cause := range []error{foxauth.ErrEmailTaken, foxauth.ErrUsed} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			opts := sqlite.Options{OnRegister: func(context.Context, *sql.Tx, foxauth.User, json.RawMessage) error {
+				return fmt.Errorf("hook says: %w", cause)
+			}}
+			env := newTestAuthWith(t, inviteByEmail, opts, "&_txlock=immediate")
+			_, invite := env.newInvite(foxauth.NewInvite{})
+			env.registerPending(invite, "fox@example.com", goodPassword)
+			status, body, _ := env.confirm(tokenIn(t, env.Letter("fox@example.com"), "/confirm"))
+			wantError(t, status, body, http.StatusInternalServerError, "internal")
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 {
+				t.Errorf("%d accounts", n)
+			}
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != 0 {
+				t.Error("the invite is used up")
+			}
+		})
 	}
 }
 
@@ -652,15 +922,15 @@ func TestChangeEmailIsLimitedPerAccount(t *testing.T) {
 	}
 }
 
-// An invited account may sit on an address it never confirmed, by a typo or on purpose. Whoever
-// proves the address gets it; the other account keeps everything else and can put it right.
+// An account from a time without a mailer may sit on an address it never confirmed, by a typo or
+// on purpose. Whoever proves the address gets it; the other account keeps everything else and can
+// put it right.
 func TestOwnerGetsAnAddressSomebodyNeverConfirmed(t *testing.T) {
 	env := newTestAuth(t, openByEmail)
-	_, invite := env.newInvite(foxauth.NewInvite{})
-	invited := env.Browser()
-	if status, body, _ := invited.Register(map[string]string{"token": invite, "email": "owner@example.com", "password": goodPassword}); status != http.StatusCreated {
-		t.Fatalf("answered %d %s", status, body)
-	}
+	env.addEmailUser("", "owner@example.com", false)
+	older := env.Browser()
+	older.SignIn("owner@example.com")
+	older.changeEmail("owner@example.com", goodPassword) // asks for a letter
 	typo := tokenIn(t, env.Letter("owner@example.com"), "/confirm")
 
 	status, body, _ := env.Register(map[string]string{"email": "owner@example.com", "password": newPassword})
@@ -672,19 +942,19 @@ func TestOwnerGetsAnAddressSomebodyNeverConfirmed(t *testing.T) {
 		t.Fatalf("the owner's sign-in: %d %s", status, body)
 	}
 	if status, _, _ := env.Browser().PostLogin("owner@example.com", goodPassword); status != http.StatusUnauthorized {
-		t.Errorf("the invited account's password opens the owner's account: %d", status)
+		t.Errorf("the older account's password opens the owner's account: %d", status)
 	}
 	status, body, _ = env.confirm(typo)
 	wantError(t, status, body, http.StatusConflict, "email_taken")
 
-	if status, body := invited.Get("/api/auth/me"); status != http.StatusOK || !strings.Contains(body, `"email":"","email_confirmed":false`) {
-		t.Fatalf("the invited account: %d %s", status, body)
+	if status, body := older.Get("/api/auth/me"); status != http.StatusOK || !strings.Contains(body, `"email":"","email_confirmed":false`) {
+		t.Fatalf("the older account: %d %s", status, body)
 	}
 	// Its login is empty now. Attempts to sign in with an empty login must not count against it.
 	for range 10 {
 		env.Browser().PostLogin("", "not the password")
 	}
-	if status, body, _ := invited.changeEmail("right@example.com", goodPassword); status != http.StatusAccepted {
+	if status, body, _ := older.changeEmail("right@example.com", goodPassword); status != http.StatusAccepted {
 		t.Fatalf("the right address: %d %s", status, body)
 	}
 	env.wantConfirm(tokenIn(t, env.Letter("right@example.com"), "/confirm"), "confirmed")

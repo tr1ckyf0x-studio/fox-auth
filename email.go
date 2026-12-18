@@ -221,26 +221,26 @@ func (a *Auth) confirmedOwner(ctx context.Context, email string) (userID string,
 
 // pendingRegistration is a registration that waits for its address to be confirmed. It lives
 // only in the data of a confirm token without a user. No account exists meanwhile, so nobody can
-// hold an address that is not theirs.
+// hold an address that is not theirs. An invite is used only when the registration is completed,
+// so several may wait on one invite, and the first to be confirmed gets it.
 type pendingRegistration struct {
 	Email        string `json:"email"`
 	DisplayName  string `json:"display_name"`
 	PasswordHash string `json:"password_hash"`
+	InviteHash   []byte `json:"invite_hash,omitempty"` // of the invite's token; nil: none
 }
 
-// opensByEmail says whether anybody may register with an address they can confirm.
-func (a *Auth) opensByEmail() bool {
-	return a.cfg.Registration == Open && a.cfg.Identifier == ByEmail
-}
+// errInviteGone means the invite of a pending registration can no longer be used.
+var errInviteGone = errors.New("foxauth: invite is no longer usable")
 
 // askToConfirmRegistration puts nu aside and sends the letter that completes it. When somebody
 // has already confirmed the address, they get another letter instead and everything else is the
 // same, down to a token nobody will ever see: the visitor must not notice the difference.
-func (a *Auth) askToConfirmRegistration(ctx context.Context, nu NewUser) error {
+func (a *Auth) askToConfirmRegistration(ctx context.Context, nu NewUser, invite []byte) error {
 	if ok, _ := a.byMail.take(nu.Email); !ok {
 		return nil
 	}
-	data, err := json.Marshal(pendingRegistration{nu.Email, nu.DisplayName, nu.PasswordHash})
+	data, err := json.Marshal(pendingRegistration{nu.Email, nu.DisplayName, nu.PasswordHash, invite})
 	if err != nil {
 		return err
 	}
@@ -290,6 +290,8 @@ func (a *Auth) handleConfirmEmail(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, "register", err)
 	case errors.Is(err, ErrEmailTaken):
 		writeError(w, http.StatusConflict, "email_taken")
+	case errors.Is(err, errInviteGone):
+		writeError(w, http.StatusNotFound, "invite_invalid")
 	case err != nil:
 		a.fail(w, r, "confirm email", err)
 	default:
@@ -300,9 +302,10 @@ func (a *Auth) handleConfirmEmail(w http.ResponseWriter, r *http.Request) {
 // confirmRegistration creates the account of a registration that waited. It does not sign
 // anybody in: the letter may have been opened by the owner of the address while the password was
 // chosen by somebody else, and then the owner must end up resetting it, not using the account.
-// ErrUsed means there is no such registration, or the service no longer takes any.
+// ErrUsed means there is no such registration, or the service would not accept it any more: its
+// settings may have changed since. errInviteGone means it came with an invite that is not good now.
 func (a *Auth) confirmRegistration(ctx context.Context, tokenHash []byte, now time.Time) error {
-	if !a.opensByEmail() {
+	if a.cfg.Identifier != ByEmail {
 		return ErrUsed
 	}
 	userID, data, err := a.store.TakeToken(ctx, tokenConfirm, tokenHash, now)
@@ -316,13 +319,32 @@ func (a *Auth) confirmRegistration(ctx context.Context, tokenHash []byte, now ti
 	if err := json.Unmarshal(data, &p); err != nil {
 		return fmt.Errorf("foxauth: read pending registration: %w", err)
 	}
+	inv, err := a.inviteByHash(ctx, p.InviteHash)
+	if err != nil {
+		return err
+	}
+	if p.InviteHash != nil {
+		usable, err := a.usable(ctx, inv)
+		if err != nil {
+			return err
+		}
+		if !usable {
+			return errInviteGone
+		}
+	}
+	if _, refused := a.modeRefusal(p.InviteHash, inv); refused != "" {
+		return ErrUsed
+	}
 	_, err = a.store.Register(ctx, NewUser{
 		User: User{
 			ID: newID(), Email: p.Email, EmailConfirmed: true, DisplayName: p.DisplayName,
 			Role: RoleUser, CreatedAt: now,
 		},
 		PasswordHash: p.PasswordHash,
-	}, nil)
+	}, p.InviteHash)
+	if errors.Is(err, ErrUsed) && !errors.Is(err, ErrOnRegister) { // used since the look
+		return errInviteGone
+	}
 	return err
 }
 

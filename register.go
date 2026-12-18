@@ -33,12 +33,13 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, what, err)
 	}
 
-	inv, err := a.inviteByToken(r.Context(), req.Token)
+	invite := inviteHash(req.Token)
+	inv, err := a.inviteByHash(r.Context(), invite)
 	if err != nil {
 		fail("look up invite", err)
 		return
 	}
-	if status, code := a.modeRefusal(req.Token, inv); code != "" {
+	if status, code := a.modeRefusal(invite, inv); code != "" {
 		writeError(w, status, code)
 		return
 	}
@@ -47,8 +48,7 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var inviteHash []byte
-	if req.Token != "" {
+	if invite != nil {
 		usable, err := a.usable(r.Context(), inv)
 		if err != nil {
 			fail("check invite", err)
@@ -58,7 +58,6 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "invite_invalid")
 			return
 		}
-		inviteHash = hashSecret(req.Token)
 	}
 
 	// Only now the slow hash: a request that was going to fail anyway must not cost 64 MiB and
@@ -70,26 +69,34 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	nu.PasswordHash = hash
 
-	// An invite or a setup link is permission enough; without one the address has to be confirmed
-	// before there is an account. The attempt stays counted, or letters could be sent without end.
-	if req.Token == "" && a.opensByEmail() {
-		if err := a.askToConfirmRegistration(r.Context(), nu); err != nil {
+	// A good invite was no guess. Without one the attempt stays counted: nothing else would stop
+	// one visitor from making accounts, or sending letters, without end.
+	succeeded := func() {
+		if invite != nil {
+			a.byInvite.giveBack(key)
+		}
+	}
+
+	// Where the address is the login name and letters can be sent, there is no account before the
+	// address is confirmed, invited or not: an unconfirmed one might be somebody else's login.
+	if a.cfg.Identifier == ByEmail && a.cfg.Mailer != nil {
+		if err := a.askToConfirmRegistration(r.Context(), nu, invite); err != nil {
 			fail("put registration aside", err)
 			return
 		}
+		succeeded()
 		writeStatus(w, http.StatusAccepted, "confirm_email")
 		return
 	}
 
-	// With a mailer an account gets its address only once that is confirmed, except where the
-	// address is the login name and the account could not be used without it.
-	email := nu.Email
-	if a.cfg.Mailer != nil && a.cfg.Identifier == ByUsername {
-		nu.Email = ""
+	// Where the username is the login, the account can do without its address until that is confirmed.
+	toConfirm := ""
+	if a.cfg.Mailer != nil {
+		toConfirm, nu.Email = nu.Email, ""
 	}
 	nu.ID, nu.CreatedAt, nu.Role = newID(), a.cfg.Now(), RoleUser
 
-	user, err := a.store.Register(r.Context(), nu, inviteHash)
+	user, err := a.store.Register(r.Context(), nu, invite)
 	switch {
 	case errors.Is(err, ErrOnRegister): // the service's own error, whatever it wraps: first
 		fail("register", err)
@@ -116,27 +123,24 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err := a.endCurrentSession(r); err != nil {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
 	}
-	if email != "" && a.cfg.Mailer != nil {
+	if toConfirm != "" {
 		// The account exists whatever happens here, and the person can ask for the letter again.
-		if err := a.askToConfirm(r.Context(), user.ID, hash, email); err != nil {
+		if err := a.askToConfirm(r.Context(), user.ID, hash, toConfirm); err != nil {
 			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: confirm email after registration", "user", user.ID, "error", err)
 		}
 	}
-	// A good invite was no guess. Without one the attempt stays counted: nothing else would stop
-	// one visitor from making accounts without end.
-	if req.Token != "" {
-		a.byInvite.giveBack(key)
-	}
+	succeeded()
 	writeJSON(w, http.StatusCreated, newAPIUser(user))
 }
 
 // modeRefusal says why the registration mode does not let this visitor register, as a status
-// and a code, or "" when it does. inv is the invite the token names, nil if none. In Closed
-// mode only a setup link gets in; any other token, known or not, is told the same thing.
-func (a *Auth) modeRefusal(token string, inv *Invite) (status int, code string) {
+// and a code, or "" when it does. hash is of the token the visitor brought, nil if none, and inv
+// the invite it names, nil if there is no such. In Closed mode only a setup link gets in; any
+// other token, known or not, is told the same thing.
+func (a *Auth) modeRefusal(hash []byte, inv *Invite) (status int, code string) {
 	switch a.cfg.Registration {
 	case InviteOnly:
-		if token == "" {
+		if hash == nil {
 			return http.StatusForbidden, "invite_required"
 		}
 	case Closed:
