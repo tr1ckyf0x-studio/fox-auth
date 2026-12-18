@@ -13,6 +13,8 @@ import (
 // Every transaction here starts with a write, so it holds the write lock from its start and
 // needs no immediate mode from the service's DSN (see Register).
 
+// CreateEmailToken inserts only while the verified hash is still the stored one. If it is not, the
+// older tokens stay: the rollback brings them back.
 func (s *Store) CreateEmailToken(ctx context.Context, hash []byte, userID, passwordHash, email string, expires time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -38,6 +40,7 @@ func (s *Store) CreateEmailToken(ctx context.Context, hash []byte, userID, passw
 	return nil
 }
 
+// DropOtherEmailTokens ends the links that would give the account any other address.
 func (s *Store) DropOtherEmailTokens(ctx context.Context, userID, email string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind = 'confirm' AND data <> ?`, userID, []byte(email))
 	if err != nil {
@@ -46,6 +49,8 @@ func (s *Store) DropOtherEmailTokens(ctx context.Context, userID, email string) 
 	return nil
 }
 
+// CreateResetTokenByEmail finds the account in the INSERT itself, so the address is still its own
+// at the moment the token appears.
 func (s *Store) CreateResetTokenByEmail(ctx context.Context, hash []byte, email string, expires time.Time) error {
 	if email == "" { // empty means "not set", never a match
 		return foxauth.ErrNotFound
@@ -75,6 +80,7 @@ func (s *Store) CreateResetTokenByEmail(ctx context.Context, hash []byte, email 
 	return nil
 }
 
+// ConfirmEmail spends the token and changes the address together, or does neither.
 func (s *Store) ConfirmEmail(ctx context.Context, hash []byte, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -108,6 +114,7 @@ func (s *Store) ConfirmEmail(ctx context.Context, hash []byte, now time.Time) er
 	return nil
 }
 
+// SetEmail changes the address without a confirmation, for a service that sends no letters.
 func (s *Store) SetEmail(ctx context.Context, userID, passwordHash, email string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

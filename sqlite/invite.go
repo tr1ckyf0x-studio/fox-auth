@@ -34,6 +34,7 @@ func scanInvite(row scanner) (foxauth.Invite, error) {
 	return inv, nil
 }
 
+// CreateInvite stores an invite. A setup invite first replaces the unused one before it.
 func (s *Store) CreateInvite(ctx context.Context, inv foxauth.Invite, tokenHash []byte) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -59,6 +60,7 @@ func (s *Store) CreateInvite(ctx context.Context, inv foxauth.Invite, tokenHash 
 	return nil
 }
 
+// Invites lists the invites, the newest first, without the setup links.
 func (s *Store) Invites(ctx context.Context) ([]foxauth.Invite, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+inviteColumns+` FROM auth_invites WHERE setup = 0 ORDER BY created_at DESC, id`)
@@ -80,6 +82,7 @@ func (s *Store) Invites(ctx context.Context) ([]foxauth.Invite, error) {
 	return invites, nil
 }
 
+// InviteByHash finds an invite by the SHA-256 of its secret, used and expired ones included.
 func (s *Store) InviteByHash(ctx context.Context, tokenHash []byte) (foxauth.Invite, error) {
 	inv, err := scanInvite(s.db.QueryRowContext(ctx, `SELECT `+inviteColumns+` FROM auth_invites WHERE token_hash = ?`, tokenHash))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,6 +94,7 @@ func (s *Store) InviteByHash(ctx context.Context, tokenHash []byte) (foxauth.Inv
 	return inv, nil
 }
 
+// RevokeInvite deletes an unused invite; a used one stays as a record of who joined by it.
 func (s *Store) RevokeInvite(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_invites WHERE id = ? AND setup = 0 AND used_at = 0`, id)
 	if err != nil {
@@ -111,7 +115,9 @@ func (s *Store) RevokeInvite(ctx context.Context, id string) error {
 	return foxauth.ErrUsed
 }
 
-// Register does not rely on the service's DSN asking for immediate transactions: the invite is
+// Register creates the account and spends the invite in one transaction, with OnRegister inside it.
+//
+// It does not rely on the service's DSN asking for immediate transactions: the invite is
 // spent by the first statement, an UPDATE, so the transaction takes the write lock at once.
 // A read first would take a read snapshot, and upgrading it later fails with "database is
 // locked" (SQLITE_BUSY) when another writer got in between, whatever busy_timeout says.

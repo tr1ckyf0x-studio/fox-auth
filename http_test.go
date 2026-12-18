@@ -85,9 +85,9 @@ func failVerify(env *testEnv) *atomic.Int32 {
 
 func TestLogin(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 
-	status, body, h := env.PostLogin("vlad", goodPassword)
+	status, body, h := env.PostLogin("otto", goodPassword)
 	if status != http.StatusOK {
 		t.Fatalf("login answered %d %s", status, body)
 	}
@@ -98,7 +98,7 @@ func TestLogin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &u); err != nil {
 		t.Fatal(err)
 	}
-	if u["username"] != "vlad" || u["role"] != "user" || u["has_password"] != true || u["created_at"] != "2027-01-01T12:00:00Z" {
+	if u["username"] != "otto" || u["role"] != "user" || u["has_password"] != true || u["created_at"] != "2027-01-01T12:00:00Z" {
 		t.Errorf("unexpected user: %s", body)
 	}
 	for _, k := range []string{"id", "username", "email", "email_confirmed", "display_name", "role", "has_password", "created_at"} {
@@ -110,21 +110,21 @@ func TestLogin(t *testing.T) {
 		t.Error("the answer holds a password hash")
 	}
 
-	if status, body := env.Get("/whoami"); status != http.StatusOK || body != "vlad" {
+	if status, body := env.Get("/whoami"); status != http.StatusOK || body != "otto" {
 		t.Errorf("after login /whoami = %d %q", status, body)
 	}
 	status, body = env.Get("/api/auth/me")
-	if status != http.StatusOK || !strings.Contains(body, `"username":"vlad"`) {
+	if status != http.StatusOK || !strings.Contains(body, `"username":"otto"`) {
 		t.Errorf("/me = %d %s", status, body)
 	}
 }
 
 func TestLoginByEmail(t *testing.T) {
 	env := newTestAuth(t, func(c *foxauth.Config) { c.Identifier = foxauth.ByEmail })
-	env.AddPasswordUser("", "vlad@example.com")
+	env.AddPasswordUser("", "otto@example.com")
 	env.AddPasswordUser("other", "")
 
-	if status, body, _ := env.PostLogin(" Vlad@Example.com", goodPassword); status != http.StatusOK {
+	if status, body, _ := env.PostLogin(" Otto@Example.com", goodPassword); status != http.StatusOK {
 		t.Fatalf("login by email answered %d %s", status, body)
 	}
 	// In email mode a username is not a login, even a real one.
@@ -135,15 +135,15 @@ func TestLoginByEmail(t *testing.T) {
 
 func TestLoginForgivesCaseAndSpaces(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
-	if status, body, _ := env.PostLogin("Vlad ", goodPassword); status != http.StatusOK {
+	env.AddPasswordUser("otto", "")
+	if status, body, _ := env.PostLogin("Otto ", goodPassword); status != http.StatusOK {
 		t.Fatalf("answered %d %s", status, body)
 	}
 }
 
 func TestLoginSameAnswer(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	env.AddUser("oidc", foxauth.RoleUser) // no password: signs in elsewhere
 
 	var checks atomic.Int32
@@ -154,7 +154,7 @@ func TestLoginSameAnswer(t *testing.T) {
 
 	var want string
 	for _, tc := range []struct{ name, login, password string }{
-		{"wrong password", "vlad", "wrong password!"},
+		{"wrong password", "otto", "wrong password!"},
 		{"unknown user", "nobody", goodPassword},
 		{"no password", "oidc", goodPassword},
 		{"not a username", "no body!", goodPassword},
@@ -179,7 +179,7 @@ func TestLoginSameAnswer(t *testing.T) {
 func TestLoginBadRequests(t *testing.T) {
 	env := newTestAuth(t, nil)
 	for name, body := range map[string]string{
-		"not JSON":      "login=vlad",
+		"not JSON":      "login=otto",
 		"unknown field": `{"login":"a","password":"b","admin":true}`,
 		"two values":    `{"login":"a","password":"b"}{}`,
 		"stray brace":   `{"login":"a"}}`,
@@ -195,16 +195,16 @@ func TestLoginBadRequests(t *testing.T) {
 
 func TestLoginLimitPerAccount(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	failVerify(env)
 
 	for i := range 10 {
-		if status, _, _ := env.PostLogin("vlad", "wrong password!"); status != http.StatusUnauthorized {
+		if status, _, _ := env.PostLogin("otto", "wrong password!"); status != http.StatusUnauthorized {
 			t.Fatalf("failure %d answered %d", i+1, status)
 		}
 	}
 	env.Auth.SetVerify(foxauth.CheapVerify)
-	status, body, h := env.PostLogin("vlad", goodPassword)
+	status, body, h := env.PostLogin("otto", goodPassword)
 	if status != http.StatusTooManyRequests || body != `{"error":"too_many_attempts"}`+"\n" {
 		t.Fatalf("right password after 10 failures: %d %q", status, body)
 	}
@@ -213,12 +213,12 @@ func TestLoginLimitPerAccount(t *testing.T) {
 	}
 	// The spelling does not matter, and an account that does not exist is limited the same way,
 	// so the answer says nothing about which accounts exist.
-	if status, _, _ := env.PostLogin(" VLAD", goodPassword); status != http.StatusTooManyRequests {
+	if status, _, _ := env.PostLogin(" OTTO", goodPassword); status != http.StatusTooManyRequests {
 		t.Errorf("another spelling answered %d", status)
 	}
 
 	env.Clock.Advance(15 * time.Minute)
-	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
+	if status, body, _ := env.PostLogin("otto", goodPassword); status != http.StatusOK {
 		t.Fatalf("after 15 minutes: %d %s", status, body)
 	}
 }
@@ -236,7 +236,7 @@ func TestLoginLimitCoversUnknownAccounts(t *testing.T) {
 
 func TestLoginLimitPerAddress(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	checks := failVerify(env)
 
 	for i := range 30 {
@@ -245,7 +245,7 @@ func TestLoginLimitPerAddress(t *testing.T) {
 		}
 	}
 	before := checks.Load()
-	status, body, h := env.PostLogin("vlad", goodPassword)
+	status, body, h := env.PostLogin("otto", goodPassword)
 	if status != http.StatusTooManyRequests || body != `{"error":"too_many_attempts"}`+"\n" || h.Get("Retry-After") == "" {
 		t.Fatalf("31st attempt: %d %q %v", status, body, h)
 	}
@@ -255,18 +255,18 @@ func TestLoginLimitPerAddress(t *testing.T) {
 
 	env.Clock.Advance(15 * time.Minute)
 	env.Auth.SetVerify(foxauth.CheapVerify)
-	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
+	if status, body, _ := env.PostLogin("otto", goodPassword); status != http.StatusOK {
 		t.Fatalf("after 15 minutes: %d %s", status, body)
 	}
 }
 
 func TestLoginSuccessesDoNotCountAgainstTheAddress(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
 
 	for i := range 100 { // a shared office address, or a script that signs in over and over
-		if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
+		if status, body, _ := env.PostLogin("otto", goodPassword); status != http.StatusOK {
 			t.Fatalf("sign-in %d answered %d %s", i+1, status, body)
 		}
 	}
@@ -274,15 +274,15 @@ func TestLoginSuccessesDoNotCountAgainstTheAddress(t *testing.T) {
 
 func TestLoginSuccessClearsTheAccountCount(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
 
 	for range 9 {
-		env.PostLogin("vlad", "wrong password!")
+		env.PostLogin("otto", "wrong password!")
 	}
-	env.PostLogin("vlad", goodPassword)
+	env.PostLogin("otto", goodPassword)
 	for i := range 9 {
-		if status, _, _ := env.PostLogin("vlad", "wrong password!"); status != http.StatusUnauthorized {
+		if status, _, _ := env.PostLogin("otto", "wrong password!"); status != http.StatusUnauthorized {
 			t.Fatalf("failure %d after a success answered %d", i+1, status)
 		}
 	}
@@ -291,12 +291,12 @@ func TestLoginSuccessClearsTheAccountCount(t *testing.T) {
 // Counting only after the check would let a burst of parallel guesses all pass together.
 func TestLoginLimitHoldsInParallel(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	checks := failVerify(env)
 
 	var wg sync.WaitGroup
 	for range 50 {
-		wg.Go(func() { env.PostLogin("vlad", "wrong password!") })
+		wg.Go(func() { env.PostLogin("otto", "wrong password!") })
 	}
 	wg.Wait()
 	if n := checks.Load(); n > 10 {
@@ -312,9 +312,9 @@ func TestLoginUpgradesOldHash(t *testing.T) {
 	key := argon2.IDKey([]byte(goodPassword), salt, 1, 16*1024, 1, 32)
 	enc := base64.RawStdEncoding
 	old := fmt.Sprintf("$argon2id$v=19$m=16384,t=1,p=1$%s$%s", enc.EncodeToString(salt), enc.EncodeToString(key))
-	id := env.addUserWithHash("vlad", "", old)
+	id := env.addUserWithHash("otto", "", old)
 
-	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
+	if status, body, _ := env.PostLogin("otto", goodPassword); status != http.StatusOK {
 		t.Fatalf("login with the old hash answered %d %s", status, body)
 	}
 	now, err := env.Store.PasswordHash(t.Context(), id)
@@ -331,12 +331,12 @@ func TestLoginUpgradesOldHash(t *testing.T) {
 
 func TestLoginEndsTheOldSession(t *testing.T) {
 	env := newTestAuth(t, nil)
-	id := env.AddPasswordUser("vlad", "")
+	id := env.AddPasswordUser("otto", "")
 	env.Login(id)
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {
 		t.Fatalf("%d sessions before", n)
 	}
-	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
+	if status, body, _ := env.PostLogin("otto", goodPassword); status != http.StatusOK {
 		t.Fatalf("login answered %d %s", status, body)
 	}
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {
@@ -346,8 +346,8 @@ func TestLoginEndsTheOldSession(t *testing.T) {
 
 func TestLogoutEndsSession(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
-	env.PostLogin("vlad", goodPassword)
+	env.AddPasswordUser("otto", "")
+	env.PostLogin("otto", goodPassword)
 
 	var cookie *http.Cookie
 	for _, c := range env.Client.Jar.Cookies(mustURL(t, env.Server.URL)) {
@@ -476,7 +476,7 @@ func TestRouteWildcards(t *testing.T) {
 // and refuse cross-site requests.
 func TestHandlerWrapsItselfInMiddleware(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	srv := httptest.NewServer(env.Auth.Handler())
 	t.Cleanup(srv.Close)
 	jar, _ := cookiejar.New(nil)
@@ -495,10 +495,10 @@ func TestHandlerWrapsItselfInMiddleware(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if status, body := do("POST", "/api/auth/login", `{"login":"vlad","password":"`+goodPassword+`"}`); status != http.StatusOK {
+	if status, body := do("POST", "/api/auth/login", `{"login":"otto","password":"`+goodPassword+`"}`); status != http.StatusOK {
 		t.Fatalf("login: %d %s", status, body)
 	}
-	if status, body := do("GET", "/api/auth/me", ""); status != http.StatusOK || !strings.Contains(body, `"vlad"`) {
+	if status, body := do("GET", "/api/auth/me", ""); status != http.StatusOK || !strings.Contains(body, `"otto"`) {
 		t.Fatalf("me: %d %s", status, body)
 	}
 	status, body := do("POST", "/api/auth/logout", "", "Sec-Fetch-Site", "cross-site")
@@ -509,14 +509,14 @@ func TestHandlerWrapsItselfInMiddleware(t *testing.T) {
 
 func TestLoginRefusedByAccountKeepsTheAddressAllowance(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	env.AddPasswordUser("anna", "")
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
 	for range 10 {
-		env.PostLogin("vlad", "wrong password!")
+		env.PostLogin("otto", "wrong password!")
 	}
 	for range 100 { // far more than the address allowance of 30
-		if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusTooManyRequests {
+		if status, _, _ := env.PostLogin("otto", goodPassword); status != http.StatusTooManyRequests {
 			t.Fatalf("locked account answered %d", status)
 		}
 	}
@@ -527,11 +527,11 @@ func TestLoginRefusedByAccountKeepsTheAddressAllowance(t *testing.T) {
 
 func TestLoginFaultGivesAttemptsBack(t *testing.T) {
 	env := newTestAuth(t, nil)
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) { return password == goodPassword, false, nil })
 	env.DB.Exec(`DROP TABLE auth_sessions`) // creating a session now fails
 	for range 15 {
-		if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusInternalServerError {
+		if status, _, _ := env.PostLogin("otto", goodPassword); status != http.StatusInternalServerError {
 			t.Fatalf("answered %d, want 500", status)
 		}
 	}
@@ -539,10 +539,10 @@ func TestLoginFaultGivesAttemptsBack(t *testing.T) {
 
 func TestLoginKeepsTheOldSessionWhenTheNewOneFails(t *testing.T) {
 	env := newTestAuth(t, nil)
-	id := env.AddPasswordUser("vlad", "")
+	id := env.AddPasswordUser("otto", "")
 	env.Login(id)
 	env.DB.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
-	if status, _, _ := env.PostLogin("vlad", goodPassword); status != http.StatusInternalServerError {
+	if status, _, _ := env.PostLogin("otto", goodPassword); status != http.StatusInternalServerError {
 		t.Fatalf("answered %d, want 500", status)
 	}
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {

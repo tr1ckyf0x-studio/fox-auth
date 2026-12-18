@@ -37,10 +37,10 @@ func withGroups(required, admin string) func(*foxauth.Config) {
 	return func(c *foxauth.Config) { c.OIDC.RequiredGroup, c.OIDC.AdminGroup = required, admin }
 }
 
-func vlad() person {
+func otto() person {
 	return person{
-		"sub": "sub-1", "preferred_username": "vlad", "name": " Vlad Fox ",
-		"email": "Vlad@Example.com", "email_verified": true,
+		"sub": "sub-1", "preferred_username": "otto", "name": " Otto Fox ",
+		"email": "Otto@Example.com", "email_verified": true,
 	}
 }
 
@@ -58,7 +58,7 @@ func (who person) but(changes person) person {
 
 func TestOIDCRoundTrip(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	if location := env.oidcLogin(p, vlad()); location != "/" {
+	if location := env.oidcLogin(p, otto()); location != "/" {
 		t.Fatalf("led to %q", location)
 	}
 	var me struct {
@@ -71,14 +71,14 @@ func TestOIDCRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &me); err != nil {
 		t.Fatal(err)
 	}
-	if me.Username != "vlad" || me.Email != "vlad@example.com" || !me.EmailConfirmed || me.DisplayName != "Vlad Fox" || me.Role != "user" || me.HasPassword {
+	if me.Username != "otto" || me.Email != "otto@example.com" || !me.EmailConfirmed || me.DisplayName != "Otto Fox" || me.Role != "user" || me.HasPassword {
 		t.Errorf("me = %+v", me)
 	}
 	env.wantNoLetters()
 
 	// Later sign-ins find the same account. What the provider says about the person is read only once.
-	again := env.wantOIDC(p, vlad().but(person{"preferred_username": "wolf", "name": "Wolf", "email": "wolf@example.com"}))
-	if again.ID != me.ID || again.Username != "vlad" || again.DisplayName != "Vlad Fox" || again.Email != "vlad@example.com" {
+	again := env.wantOIDC(p, otto().but(person{"preferred_username": "wolf", "name": "Wolf", "email": "wolf@example.com"}))
+	if again.ID != me.ID || again.Username != "otto" || again.DisplayName != "Otto Fox" || again.Email != "otto@example.com" {
 		t.Errorf("second sign-in: %+v", again)
 	}
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 1 {
@@ -150,7 +150,7 @@ func TestOIDCChecks(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, p := newOIDCAuth(t, openOIDC)
-			callback := p.approve(env.beginOIDC(""), vlad())
+			callback := p.approve(env.beginOIDC(""), otto())
 			if c.callback != nil {
 				callback = c.callback(callback)
 			}
@@ -187,7 +187,7 @@ func (e *testEnv) oidcSecret() string {
 func TestOIDCCallbackIsSingleUse(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	for _, first := range []string{"/", "/login?error=ceremony_expired"} {
-		callback := p.approve(env.beginOIDC(""), vlad())
+		callback := p.approve(env.beginOIDC(""), otto())
 		secret := env.oidcSecret()
 		used := callback
 		if first != "/" {
@@ -251,7 +251,7 @@ func TestOIDCCookie(t *testing.T) {
 func TestOIDCStateIsNoPasskeyState(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	env.beginPasskeyLogin()
-	callback := p.approve(env.beginOIDC(""), vlad())
+	callback := p.approve(env.beginOIDC(""), otto())
 	env.Client.Jar.SetCookies(mustURL(t, env.Server.URL), []*http.Cookie{{Name: "foxauth-oidc", Value: env.ceremonySecret(), Path: "/"}})
 	env.wantRedirect(callback, "/login?error=ceremony_expired")
 }
@@ -285,14 +285,14 @@ func TestOIDCReturnPath(t *testing.T) {
 		" /library":                   "/home",
 	} {
 		env.Clock.Advance(time.Minute) // starts have a limit
-		env.wantRedirect(p.approve(env.beginOIDC(given), vlad()), want)
+		env.wantRedirect(p.approve(env.beginOIDC(given), otto()), want)
 
 		status, body, _ := env.postJSON(oidcStart, map[string]string{"return": given})
 		var v struct{ URL string }
 		if err := json.Unmarshal([]byte(body), &v); status != http.StatusOK || err != nil {
 			t.Fatalf("%q: %d %s", given, status, body)
 		}
-		env.wantRedirect(p.approve(v.URL, vlad()), want)
+		env.wantRedirect(p.approve(v.URL, otto()), want)
 	}
 }
 
@@ -321,7 +321,7 @@ func TestOIDCProviderDown(t *testing.T) {
 	}
 	env.SignIn("fox")
 	p.with(func() { p.down = false })
-	env.wantOIDC(p, vlad())
+	env.wantOIDC(p, otto())
 	if p.discoveries != 3 {
 		t.Errorf("%d discoveries, want 3", p.discoveries)
 	}
@@ -366,7 +366,7 @@ func TestOIDCDiscoveryOutlivesTheRequest(t *testing.T) {
 	<-answered
 	p.with(func() { p.entered = nil })
 	asked <- struct{}{}
-	env.wantOIDC(p, vlad())
+	env.wantOIDC(p, otto())
 	if p.discoveries != 1 {
 		t.Errorf("%d discoveries, want the first to be used", p.discoveries)
 	}
@@ -374,9 +374,9 @@ func TestOIDCDiscoveryOutlivesTheRequest(t *testing.T) {
 
 func TestOIDCKeyRotation(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	env.wantOIDC(p, vlad())
+	env.wantOIDC(p, otto())
 	p.rotateKey()
-	env.wantOIDC(p, vlad())
+	env.wantOIDC(p, otto())
 }
 
 // Some providers take the client's secret in the body only. The library finds that out by a refused
@@ -385,7 +385,7 @@ func TestOIDCSecretInTheBody(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	p.inBody = true
 	for range 3 {
-		env.wantOIDC(p, vlad())
+		env.wantOIDC(p, otto())
 	}
 	if p.refusedClients != 1 {
 		t.Errorf("%d refused calls over 3 sign-ins, want 1", p.refusedClients)
@@ -404,14 +404,14 @@ func TestOIDCGroups(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			env, p := newOIDCAuth(t, all(withMode(mode), withGroups("den", "")))
 			p.userinfo = map[string]any{"sub": "sub-1"}
-			env.wantOIDCRefused(p, vlad(), "no_access")
-			env.wantOIDCRefused(p, vlad().but(person{"groups": []string{"denmark", "Den"}}), "no_access")
+			env.wantOIDCRefused(p, otto(), "no_access")
+			env.wantOIDCRefused(p, otto().but(person{"groups": []string{"denmark", "Den"}}), "no_access")
 			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 {
 				t.Fatalf("%d users", n)
 			}
-			member := env.wantOIDC(p, vlad().but(person{"groups": []string{"cats", "den"}}))
-			env.wantOIDCRefused(p, vlad().but(person{"groups": []string{"cats"}}), "no_access") // removed since
-			if again := env.wantOIDC(p, vlad().but(person{"groups": "den"})); again.ID != member.ID {
+			member := env.wantOIDC(p, otto().but(person{"groups": []string{"cats", "den"}}))
+			env.wantOIDCRefused(p, otto().but(person{"groups": []string{"cats"}}), "no_access") // removed since
+			if again := env.wantOIDC(p, otto().but(person{"groups": "den"})); again.ID != member.ID {
 				t.Error("another account")
 			}
 		})
@@ -421,7 +421,7 @@ func TestOIDCGroups(t *testing.T) {
 func TestOIDCInviteDoesNotReplaceTheGroup(t *testing.T) {
 	env, p := newOIDCAuth(t, all(withMode(foxauth.InviteOnly), withGroups("den", "")))
 	_, token := env.newInvite(foxauth.NewInvite{})
-	stranger := vlad().but(person{"groups": []string{}})
+	stranger := otto().but(person{"groups": []string{}})
 	env.wantRedirect(p.approve(env.beginWithInvite(token), stranger), "/login?error=no_access")
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != 0 {
 		t.Error("the invite was spent")
@@ -433,21 +433,21 @@ func TestOIDCGroupsFromUserinfo(t *testing.T) {
 		c.OIDC.GroupsClaim, c.OIDC.RequiredGroup, c.OIDC.AdminGroup = "roles", "den", "boss"
 	})
 	p.userinfo = map[string]any{"sub": "sub-1", "roles": []string{"den", "boss"}}
-	if u := env.wantOIDC(p, vlad()); u.Role != foxauth.RoleAdmin {
+	if u := env.wantOIDC(p, otto()); u.Role != foxauth.RoleAdmin {
 		t.Errorf("role %q", u.Role)
 	}
 	// The ID token goes first, also when it says "none".
 	calls := p.userinfoCalls
-	env.wantOIDCRefused(p, vlad().but(person{"roles": []string{}}), "no_access")
+	env.wantOIDCRefused(p, otto().but(person{"roles": []string{}}), "no_access")
 	if p.userinfoCalls != calls {
 		t.Error("userinfo was asked although the ID token had the claim")
 	}
-	env.wantOIDC(p, vlad()) // an admin again
+	env.wantOIDC(p, otto()) // an admin again
 	p.userinfo = map[string]any{"sub": "another", "roles": []string{"den"}}
-	env.wantOIDCRefused(p, vlad(), "provider_error")
+	env.wantOIDCRefused(p, otto(), "provider_error")
 	// An answer that did not come is not "no groups": nobody may lose a role or a session by it.
 	p.userinfo = nil
-	env.wantOIDCRefused(p, vlad(), "provider_error")
+	env.wantOIDCRefused(p, otto(), "provider_error")
 	if u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1"); err != nil || u.Role != foxauth.RoleAdmin {
 		t.Errorf("role %q, %v", u.Role, err)
 	}
@@ -458,7 +458,7 @@ func TestOIDCGroupsFromUserinfo(t *testing.T) {
 
 func TestOIDCAsksUserinfoOnlyForGroups(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	env.wantOIDC(p, vlad())
+	env.wantOIDC(p, otto())
 	if p.userinfoCalls != 0 {
 		t.Error("userinfo was asked although no group matters")
 	}
@@ -471,7 +471,7 @@ func TestOIDCRoleFollowsGroup(t *testing.T) {
 		groups person
 		role   foxauth.Role
 	}{{in, "admin"}, {out, "user"}, {in, "admin"}} { // the last admin too: the provider's word wins
-		if u := env.wantOIDC(p, vlad().but(c.groups)); u.Role != c.role {
+		if u := env.wantOIDC(p, otto().but(c.groups)); u.Role != c.role {
 			t.Errorf("groups %v gave %q", c.groups, u.Role)
 		}
 	}
@@ -497,7 +497,7 @@ func TestOIDCLeavingTheGroupEndsEverything(t *testing.T) {
 				bystander := env.Browser()
 				bystander.SignIn("cat")
 				laptop := env.Browser()
-				if location := laptop.oidcLogin(p, vlad().but(person{"groups": []string{"den", "boss"}})); location != "/" {
+				if location := laptop.oidcLogin(p, otto().but(person{"groups": []string{"den", "boss"}})); location != "/" {
 					t.Fatalf("led to %q", location)
 				}
 				u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1")
@@ -512,7 +512,7 @@ func TestOIDCLeavingTheGroupEndsEverything(t *testing.T) {
 				if c.admitted {
 					want, status = "/", http.StatusOK
 				}
-				if location := phone.oidcLogin(p, vlad().but(c.groups)); location != want {
+				if location := phone.oidcLogin(p, otto().but(c.groups)); location != want {
 					t.Fatalf("led to %q, want %q", location, want)
 				}
 				phone.wantMe(status)
@@ -542,7 +542,7 @@ func TestOIDCLeavingTheGroupInTheSameBrowser(t *testing.T) {
 		}
 		return false
 	}
-	in, out := vlad().but(person{"groups": "den"}), vlad().but(person{"groups": "cats"})
+	in, out := otto().but(person{"groups": "den"}), otto().but(person{"groups": "cats"})
 	env.oidcLogin(p, in)
 	env.wantMe(http.StatusOK)
 	if location := env.oidcLogin(p, out); location != "/login?error=no_access" || hasCookie() {
@@ -559,9 +559,9 @@ func TestOIDCLeavingTheGroupInTheSameBrowser(t *testing.T) {
 
 func TestOIDCShutOutFaultIsInternal(t *testing.T) {
 	env, p := newOIDCAuth(t, withGroups("den", "boss"))
-	u := env.wantOIDC(p, vlad().but(person{"groups": []string{"den", "boss"}}))
+	u := env.wantOIDC(p, otto().but(person{"groups": []string{"den", "boss"}}))
 	env.Exec(`CREATE TRIGGER no_less BEFORE UPDATE ON auth_users BEGIN SELECT RAISE(ABORT, 'full'); END`)
-	env.wantOIDCRefused(p, vlad().but(person{"groups": "cats"}), "internal")
+	env.wantOIDCRefused(p, otto().but(person{"groups": "cats"}), "internal")
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions WHERE user_id = ?`, u.ID); n != 1 {
 		t.Errorf("%d sessions: half of the change was kept", n)
 	}
@@ -569,7 +569,7 @@ func TestOIDCShutOutFaultIsInternal(t *testing.T) {
 
 func TestOIDCRoleIsLeftAloneWithoutAdminGroup(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	who := vlad().but(person{"groups": []string{"admin"}})
+	who := otto().but(person{"groups": []string{"admin"}})
 	u := env.wantOIDC(p, who)
 	if u.Role != foxauth.RoleUser {
 		t.Errorf("new account has role %q", u.Role)
@@ -589,7 +589,7 @@ func TestOIDCModes(t *testing.T) {
 	} {
 		t.Run(string(mode), func(t *testing.T) {
 			env, p := newOIDCAuth(t, withMode(mode))
-			env.wantOIDCRefused(p, vlad(), code)
+			env.wantOIDCRefused(p, otto(), code)
 			// A known identity signs in whatever the mode.
 			_, err := env.Store.Register(t.Context(), foxauth.NewUser{
 				User: foxauth.User{ID: "u1", Username: "fox", Role: "user", CreatedAt: env.Clock.Now()}, Issuer: p.Issuer, Subject: "sub-1",
@@ -597,7 +597,7 @@ func TestOIDCModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if u := env.wantOIDC(p, vlad()); u.ID != "u1" {
+			if u := env.wantOIDC(p, otto()); u.ID != "u1" {
 				t.Errorf("signed in as %q", u.ID)
 			}
 		})
@@ -616,7 +616,7 @@ func TestOIDCInvite(t *testing.T) {
 	p.clock = env.Clock
 
 	inv, token := env.newInvite(foxauth.NewInvite{Role: foxauth.RoleAdmin, Data: json.RawMessage(`{"team":"red"}`)})
-	env.wantRedirect(p.approve(env.beginWithInvite(token), vlad()), "/welcome")
+	env.wantRedirect(p.approve(env.beginWithInvite(token), otto()), "/welcome")
 	u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1")
 	if err != nil || u.Role != foxauth.RoleAdmin {
 		t.Fatalf("user = %+v, %v", u, err)
@@ -629,7 +629,7 @@ func TestOIDCInvite(t *testing.T) {
 	}
 
 	// Used, unknown, expired.
-	other := vlad().but(person{"sub": "sub-2"})
+	other := otto().but(person{"sub": "sub-2"})
 	env.wantRedirect(p.approve(env.Browser().beginWithInvite(token), other), "/login?error=ceremony_expired") // another browser's
 	for _, bad := range []string{token, "nonsense"} {
 		env.wantRedirect(p.approve(env.beginWithInvite(bad), other), "/login?error=invite_invalid")
@@ -640,7 +640,7 @@ func TestOIDCInvite(t *testing.T) {
 
 	// Somebody with an account just signs in, and the invite stays for another.
 	_, fresh = env.newInvite(foxauth.NewInvite{})
-	env.wantRedirect(p.approve(env.beginWithInvite(fresh), vlad()), "/welcome")
+	env.wantRedirect(p.approve(env.beginWithInvite(fresh), otto()), "/welcome")
 	env.wantRedirect(p.approve(env.beginWithInvite(fresh), other), "/welcome")
 	if len(data) != 2 {
 		t.Errorf("%d registrations", len(data))
@@ -660,12 +660,12 @@ func TestOIDCInviteIsNeverStoredInTheClear(t *testing.T) {
 func TestOIDCSetupLink(t *testing.T) {
 	env, p := newOIDCAuth(t, nil)
 	_, token := env.newInvite(foxauth.NewInvite{})
-	env.wantRedirect(p.approve(env.beginWithInvite(token), vlad()), "/login?error=registration_closed")
+	env.wantRedirect(p.approve(env.beginWithInvite(token), otto()), "/login?error=registration_closed")
 	link, err := env.Auth.SetupLink(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.wantRedirect(p.approve(env.beginWithInvite(tokenOf(t, link)), vlad()), "/welcome")
+	env.wantRedirect(p.approve(env.beginWithInvite(tokenOf(t, link)), otto()), "/welcome")
 	if u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1"); err != nil || u.Role != foxauth.RoleAdmin {
 		t.Errorf("user = %+v, %v", u, err)
 	}
@@ -675,7 +675,7 @@ func TestOIDCSetupLink(t *testing.T) {
 // accepts is claimed like any other, and then it must be good.
 func TestOIDCMemberWithInvite(t *testing.T) {
 	member := func(sub string) person {
-		return vlad().but(person{"sub": sub, "groups": []string{"den"}})
+		return otto().but(person{"sub": sub, "groups": []string{"den"}})
 	}
 	env, p := newOIDCAuth(t, withGroups("den", ""))
 	_, token := env.newInvite(foxauth.NewInvite{Role: foxauth.RoleAdmin})
@@ -710,7 +710,7 @@ func TestOIDCGroupWinsOverTheInvitesRole(t *testing.T) {
 		group         string
 	}{{"admin", "user", "den"}, {"user", "admin", "boss"}} {
 		_, token := env.newInvite(foxauth.NewInvite{Role: c.invited})
-		who := vlad().but(person{"sub": fmt.Sprint("s", i), "groups": []string{c.group}})
+		who := otto().but(person{"sub": fmt.Sprint("s", i), "groups": []string{c.group}})
 		env.wantRedirect(p.approve(env.beginWithInvite(token), who), "/welcome")
 		u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, fmt.Sprint("s", i))
 		if err != nil || u.Role != c.want || seen[i] != c.want {
@@ -721,20 +721,20 @@ func TestOIDCGroupWinsOverTheInvitesRole(t *testing.T) {
 
 func TestOIDCNameCollision(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	local := env.AddPasswordUser("vlad", "")
-	u := env.wantOIDC(p, vlad())
-	if u.ID == local || u.Username != "vlad-2" {
+	local := env.AddPasswordUser("otto", "")
+	u := env.wantOIDC(p, otto())
+	if u.ID == local || u.Username != "otto-2" {
 		t.Errorf("user = %+v", u)
 	}
-	env.Browser().SignIn("vlad") // the local account is as it was
+	env.Browser().SignIn("otto") // the local account is as it was
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_identities WHERE user_id = ?`, local); n != 0 {
 		t.Error("the local account got the identity")
 	}
 	for i := 3; i <= 20; i++ {
-		env.AddUser(fmt.Sprintf("vlad-%d", i), foxauth.RoleUser)
+		env.AddUser(fmt.Sprintf("otto-%d", i), foxauth.RoleUser)
 	}
-	u = env.wantOIDC(p, vlad().but(person{"sub": "sub-2", "email": nil}))
-	if suffix, ok := strings.CutPrefix(u.Username, "vlad-"); !ok || len(suffix) != 8 {
+	u = env.wantOIDC(p, otto().but(person{"sub": "sub-2", "email": nil}))
+	if suffix, ok := strings.CutPrefix(u.Username, "otto-"); !ok || len(suffix) != 8 {
 		t.Errorf("after 20 taken names: %q", u.Username)
 	}
 	if _, err := foxauth.NormalizeUsername(u.Username); err != nil {
@@ -785,26 +785,26 @@ func TestOIDCDisplayNames(t *testing.T) {
 func TestOIDCEmailNeverLinks(t *testing.T) {
 	t.Run("by username", func(t *testing.T) {
 		env, p := newOIDCAuth(t, openOIDC)
-		owner := env.addEmailUser("fox", "vlad@example.com", true)
-		u := env.wantOIDC(p, vlad())
-		if u.ID == owner || u.Username != "vlad" || u.Email != "" || u.EmailConfirmed {
+		owner := env.addEmailUser("fox", "otto@example.com", true)
+		u := env.wantOIDC(p, otto())
+		if u.ID == owner || u.Username != "otto" || u.Email != "" || u.EmailConfirmed {
 			t.Errorf("user = %+v", u)
 		}
-		env.wantEmail(owner, "vlad@example.com", true)
+		env.wantEmail(owner, "otto@example.com", true)
 	})
 	t.Run("by username, both taken", func(t *testing.T) {
 		env, p := newOIDCAuth(t, openOIDC)
-		env.addEmailUser("vlad", "vlad@example.com", true)
-		if u := env.wantOIDC(p, vlad()); u.Username != "vlad-2" || u.Email != "" {
+		env.addEmailUser("otto", "otto@example.com", true)
+		if u := env.wantOIDC(p, otto()); u.Username != "otto-2" || u.Email != "" {
 			t.Errorf("user = %+v", u)
 		}
 	})
 	t.Run("by email", func(t *testing.T) {
 		env, p := newOIDCAuth(t, all(openOIDC, byEmail))
-		owner := env.addEmailUser("", "vlad@example.com", true)
-		env.wantOIDCRefused(p, vlad(), "email_taken")
-		env.wantEmail(owner, "vlad@example.com", true)
-		u := env.wantOIDC(p, vlad().but(person{"email": "other@example.com"}))
+		owner := env.addEmailUser("", "otto@example.com", true)
+		env.wantOIDCRefused(p, otto(), "email_taken")
+		env.wantEmail(owner, "otto@example.com", true)
+		u := env.wantOIDC(p, otto().but(person{"email": "other@example.com"}))
 		if u.ID == owner || u.Username != "" || u.Email != "other@example.com" || !u.EmailConfirmed {
 			t.Errorf("user = %+v", u)
 		}
@@ -815,8 +815,8 @@ func TestOIDCEmailNeverLinks(t *testing.T) {
 func TestOIDCVerifiedAddressMovesFromWhoNeverConfirmedIt(t *testing.T) {
 	for _, identifier := range []foxauth.Identifier{foxauth.ByUsername, foxauth.ByEmail} {
 		env, p := newOIDCAuth(t, all(openOIDC, func(c *foxauth.Config) { c.Identifier = identifier }))
-		squatter := env.addEmailUser("fox", "vlad@example.com", false)
-		if u := env.wantOIDC(p, vlad()); u.Email != "vlad@example.com" || !u.EmailConfirmed {
+		squatter := env.addEmailUser("fox", "otto@example.com", false)
+		if u := env.wantOIDC(p, otto()); u.Email != "otto@example.com" || !u.EmailConfirmed {
 			t.Errorf("%s: user = %+v", identifier, u)
 		}
 		env.wantEmail(squatter, "", false)
@@ -830,20 +830,20 @@ func TestOIDCEmailVerifiedClaim(t *testing.T) {
 		verified bool
 	}{{true, true}, {"true", true}, {false, false}, {"false", false}, {"yes", false}, {1, false}, {nil, false}} {
 		email := fmt.Sprintf("a%d@example.com", i)
-		u := env.wantOIDC(p, vlad().but(person{"sub": fmt.Sprint("s", i), "email": email, "email_verified": c.claim}))
+		u := env.wantOIDC(p, otto().but(person{"sub": fmt.Sprint("s", i), "email": email, "email_verified": c.claim}))
 		if u.EmailConfirmed != c.verified || (u.Email == email) != c.verified {
 			t.Errorf("claim %v: %q, %v", c.claim, u.Email, u.EmailConfirmed)
 		}
 	}
 	// An address our own rules refuse is no address.
-	if u := env.wantOIDC(p, vlad().but(person{"sub": "bad", "email": "not an address"})); u.Email != "" || u.EmailConfirmed {
+	if u := env.wantOIDC(p, otto().but(person{"sub": "bad", "email": "not an address"})); u.Email != "" || u.EmailConfirmed {
 		t.Errorf("user = %+v", u)
 	}
 }
 
 func TestOIDCUnverifiedAddress(t *testing.T) {
 	unproven := func(sub, email string) person {
-		return vlad().but(person{"sub": sub, "email": email, "email_verified": false})
+		return otto().but(person{"sub": sub, "email": email, "email_verified": false})
 	}
 	for _, identifier := range []foxauth.Identifier{foxauth.ByUsername, foxauth.ByEmail} {
 		t.Run(string(identifier), func(t *testing.T) {
@@ -878,7 +878,7 @@ func TestOIDCSimultaneousFirstSignIns(t *testing.T) {
 			env, p := newOIDCAuth(t, tweak)
 			_, token := env.newInvite(foxauth.NewInvite{})
 			other := env.Browser()
-			mine, theirs := p.approve(env.beginWithInvite(token), vlad()), p.approve(other.beginWithInvite(token), vlad())
+			mine, theirs := p.approve(env.beginWithInvite(token), otto()), p.approve(other.beginWithInvite(token), otto())
 			// The other tab finishes after this one has found no account and before it makes one.
 			var begun atomic.Bool // not sync.Once: the other tab comes through here as well
 			env.Store.beforeRegister = func() {
@@ -905,7 +905,7 @@ func TestOIDCSimultaneousSignInsInParallel(t *testing.T) {
 	var wg sync.WaitGroup
 	for range tabs {
 		browser := env.Browser()
-		callback := p.approve(browser.beginOIDC(""), vlad())
+		callback := p.approve(browser.beginOIDC(""), otto())
 		wg.Go(func() {
 			if _, location := browser.visit(callback); location != "/" {
 				t.Errorf("led to %q", location)
@@ -922,13 +922,13 @@ func TestOIDCSimultaneousSignInsInParallel(t *testing.T) {
 // The account goes after the sign-in was checked and before the session exists.
 func TestOIDCAccountDeletedDuringSignIn(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	u := env.wantOIDC(p, vlad())
+	u := env.wantOIDC(p, otto())
 	env.Store.beforeIdentitySession = func() {
 		if err := env.Store.DeleteUser(t.Context(), u.ID); err != nil {
 			t.Error(err)
 		}
 	}
-	env.wantOIDCRefused(p, vlad(), "no_access")
+	env.wantOIDCRefused(p, otto(), "no_access")
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 0 {
 		t.Errorf("%d sessions", n)
 	}
@@ -938,10 +938,10 @@ func TestOIDCEndsTheOldSession(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	old := env.AddPasswordUser("cat", "")
 	env.SignIn("cat")
-	callback := p.approve(env.beginOIDC(""), vlad())
+	callback := p.approve(env.beginOIDC(""), otto())
 	env.wantMe(http.StatusOK)
 	env.wantRedirect(callback, "/")
-	if _, body := env.Get("/whoami"); body != "vlad" {
+	if _, body := env.Get("/whoami"); body != "otto" {
 		t.Errorf("signed in as %q", body)
 	}
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions WHERE user_id = ?`, old); n != 0 {
@@ -955,12 +955,12 @@ func TestOIDCEndsTheOldSession(t *testing.T) {
 
 func TestOIDCAccountHasNoPassword(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	env.oidcLogin(p, vlad())
+	env.oidcLogin(p, otto())
 	status, body, _ := env.changePassword("", newPassword)
 	wantError(t, status, body, http.StatusConflict, "no_password")
 	status, body, _ = env.postJSON(registerBegin, map[string]string{"password": ""})
 	wantError(t, status, body, http.StatusConflict, "no_password")
-	status, body, _ = env.Browser().PostLogin("vlad", "")
+	status, body, _ = env.Browser().PostLogin("otto", "")
 	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
 }
 
@@ -991,9 +991,9 @@ func TestOIDCStartLimitPerAddress(t *testing.T) {
 func TestOIDCCallbackLimitPerAddress(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	for range 35 { // a sign-in that succeeds is no guess
-		env.wantOIDC(p, vlad())
+		env.wantOIDC(p, otto())
 	}
-	callback := p.approve(env.beginOIDC(""), vlad())
+	callback := p.approve(env.beginOIDC(""), otto())
 	secret := env.oidcSecret()
 	visitor := env.Browser()
 	for range 30 {
@@ -1012,7 +1012,7 @@ func TestOIDCFaultGivesTheAttemptBack(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	env.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
 	for range 32 {
-		env.wantOIDCRefused(p, vlad(), "internal")
+		env.wantOIDCRefused(p, otto(), "internal")
 	}
 }
 
@@ -1027,7 +1027,7 @@ func TestOIDCOnRegisterErrorIsInternal(t *testing.T) {
 			p := newFakeProvider(t)
 			env := newTestAuthWith(t, func(c *foxauth.Config) { p.configure(c); openOIDC(c) }, opts, "&_txlock=immediate")
 			p.clock = env.Clock
-			env.wantOIDCRefused(p, vlad(), "internal")
+			env.wantOIDCRefused(p, otto(), "internal")
 			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 0 || calls != 1 {
 				t.Errorf("%d users after %d calls", n, calls)
 			}
@@ -1099,8 +1099,8 @@ func TestOIDCFailuresAreLoggedWithoutSecrets(t *testing.T) {
 			if c.before != nil {
 				c.before(p)
 			}
-			callback := p.approve(env.beginOIDC(""), vlad())
-			secrets := []string{env.oidcSecret(), clientSecret, "access-token", "eyJ", "no userinfo", "private", "12345", "sub-1", "vlad", "Vlad"}
+			callback := p.approve(env.beginOIDC(""), otto())
+			secrets := []string{env.oidcSecret(), clientSecret, "access-token", "eyJ", "no userinfo", "private", "12345", "sub-1", "otto", "Otto"}
 			for _, values := range mustURL(t, callback).Query() {
 				secrets = append(secrets, values...)
 			}

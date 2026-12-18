@@ -8,9 +8,9 @@ import (
 )
 
 func TestNormalizeUsername(t *testing.T) {
-	got, err := foxauth.NormalizeUsername("Vlad ")
-	if err != nil || got != "vlad" {
-		t.Fatalf("got %q, %v; want vlad", got, err)
+	got, err := foxauth.NormalizeUsername("Otto ")
+	if err != nil || got != "otto" {
+		t.Fatalf("got %q, %v; want otto", got, err)
 	}
 	for _, ok := range []string{"ab", "a.b_c-d", "0day", strings.Repeat("a", 32)} {
 		if _, err := foxauth.NormalizeUsername(ok); err != nil {

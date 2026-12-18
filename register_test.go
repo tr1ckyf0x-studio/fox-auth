@@ -606,7 +606,7 @@ func TestPasswordIsHashedOnlyForAValidInvite(t *testing.T) {
 // Registration and sign-in have separate allowances, in both directions.
 func TestRegisterAndLoginLimitsAreSeparate(t *testing.T) {
 	env := newTestAuth(t, withMode(foxauth.Open))
-	env.AddPasswordUser("vlad", "")
+	env.AddPasswordUser("otto", "")
 	for range 30 {
 		env.PostLogin("nobody", "wrong password")
 	}
@@ -618,11 +618,11 @@ func TestRegisterAndLoginLimitsAreSeparate(t *testing.T) {
 	}
 
 	env2 := newTestAuth(t, withMode(foxauth.InviteOnly))
-	env2.AddPasswordUser("vlad", "")
+	env2.AddPasswordUser("otto", "")
 	for range 30 {
 		env2.Register(reg("guess", "fox"))
 	}
-	if status, _, _ := env2.PostLogin("vlad", goodPassword); status != http.StatusOK {
+	if status, _, _ := env2.PostLogin("otto", goodPassword); status != http.StatusOK {
 		t.Fatalf("login after exhausted registrations: %d", status)
 	}
 }

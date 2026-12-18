@@ -6,9 +6,11 @@ import (
 	"time"
 )
 
+// The answers of a Store that are not faults. Callers find them with errors.Is.
 var (
 	ErrNotFound = errors.New("foxauth: not found")
-	ErrTaken    = errors.New("foxauth: already taken") // a unique value (username, email, credential id) is in use
+	// ErrTaken means a unique value (username, email, credential id) is in use.
+	ErrTaken = errors.New("foxauth: already taken")
 	// ErrUsed means a one-time secret cannot be spent: it was spent before, has expired or is unknown.
 	ErrUsed = errors.New("foxauth: already used")
 

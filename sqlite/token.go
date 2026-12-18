@@ -33,6 +33,7 @@ func (s *Store) CreateToken(ctx context.Context, kind string, hash []byte, userI
 	return nil
 }
 
+// TakeToken spends a token in one DELETE ... RETURNING, so it can be spent only once.
 func (s *Store) TakeToken(ctx context.Context, kind string, hash []byte, now time.Time) (string, []byte, error) {
 	var userID string
 	var data []byte

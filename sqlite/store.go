@@ -196,10 +196,12 @@ func whichTaken(ctx context.Context, q queryer, n foxauth.NewUser) error {
 	return nil
 }
 
+// UserByID finds a user by the library's own id.
 func (s *Store) UserByID(ctx context.Context, id string) (foxauth.User, error) {
 	return s.userWhere(ctx, `id = ?`, id)
 }
 
+// UserByUsername compares exactly: the caller has normalised the name.
 func (s *Store) UserByUsername(ctx context.Context, username string) (foxauth.User, error) {
 	if username == "" { // empty means "not set", never a match
 		return foxauth.User{}, foxauth.ErrNotFound
@@ -207,6 +209,7 @@ func (s *Store) UserByUsername(ctx context.Context, username string) (foxauth.Us
 	return s.userWhere(ctx, `username = ?`, username)
 }
 
+// UserByEmail compares exactly and finds unconfirmed addresses too.
 func (s *Store) UserByEmail(ctx context.Context, email string) (foxauth.User, error) {
 	if email == "" {
 		return foxauth.User{}, foxauth.ErrNotFound
@@ -214,6 +217,7 @@ func (s *Store) UserByEmail(ctx context.Context, email string) (foxauth.User, er
 	return s.userWhere(ctx, `email = ?`, email)
 }
 
+// PasswordHash is empty for an account without a password.
 func (s *Store) PasswordHash(ctx context.Context, userID string) (string, error) {
 	var hash string
 	err := s.db.QueryRowContext(ctx, `SELECT password_hash FROM auth_users WHERE id = ?`, userID).Scan(&hash)
@@ -262,6 +266,7 @@ func (s *Store) ChangePassword(ctx context.Context, userID, oldHash, newHash, ke
 	return nil
 }
 
+// ReplacePasswordHash changes the hash only while it is still old, decided in the UPDATE itself.
 func (s *Store) ReplacePasswordHash(ctx context.Context, userID, old, new string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET password_hash = ? WHERE id = ? AND password_hash = ?`, new, userID, old)
 	if err != nil {
@@ -273,6 +278,7 @@ func (s *Store) ReplacePasswordHash(ctx context.Context, userID, old, new string
 	return nil
 }
 
+// Users lists everybody, the oldest account first.
 func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+userColumns+` FROM auth_users ORDER BY created_at, id`)
 	if err != nil {
@@ -323,7 +329,11 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user: %w", err)
+	}
+	if n == 0 {
 		return whyNotChanged(ctx, tx, id)
 	}
 	if err := tx.Commit(); err != nil {
@@ -344,6 +354,7 @@ func whyNotChanged(ctx context.Context, q queryer, id string) error {
 	return foxauth.ErrNotFound
 }
 
+// SetRole refuses to demote the last admin, see lastAdminGuard.
 func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) error {
 	// Only a change away from admin can empty the admin list.
 	guard := ``
@@ -360,6 +371,7 @@ func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) e
 	return nil
 }
 
+// SyncRole is SetRole without the guard, for roles an identity provider decides.
 func (s *Store) SyncRole(ctx context.Context, userID string, role foxauth.Role) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(role), userID)
 	if err != nil {
@@ -371,6 +383,7 @@ func (s *Store) SyncRole(ctx context.Context, userID string, role foxauth.Role) 
 	return nil
 }
 
+// ShutOut ends all the user's sessions and, if demote, the admin role.
 func (s *Store) ShutOut(ctx context.Context, userID string, demote bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -391,6 +404,7 @@ func (s *Store) ShutOut(ctx context.Context, userID string, demote bool) error {
 	return nil
 }
 
+// CountAdmins is how SetupLink knows whether the service still needs its first admin.
 func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 	return countAdmins(ctx, s.db)
 }

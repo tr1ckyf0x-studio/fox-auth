@@ -19,13 +19,15 @@ import (
 
 // Config describes one service's sign-in. Only PublicURL is required.
 type Config struct {
-	PublicURL    string // "https://example.com": passkey domain, origin, links
-	SiteName     string
+	PublicURL    string       // "https://example.com": passkey domain, origin, links
+	SiteName     string       // in letters and passkey dialogs; empty means the host of PublicURL
 	Identifier   Identifier   // empty means ByUsername
 	Registration Registration // empty means Closed, the safe choice
 	// Zero means the default: 90 days, 7 days, 24 hours, 24 hours.
 	SessionTTL, InviteTTL, ResetTTL, ConfirmTTL time.Duration
-	TrustedProxies                              []netip.Prefix
+	// TrustedProxies are the addresses of the proxies in front of the service, and of nobody else:
+	// only they are believed when they say where a request came from. Empty: no header counts.
+	TrustedProxies []netip.Prefix
 	// ClientIPHeader is such as "CF-Connecting-IP". It is believed only when the peer and every
 	// X-Forwarded-For hop are in TrustedProxies; an untrusted hop is the visitor's address and wins.
 	ClientIPHeader string
@@ -34,9 +36,9 @@ type Config struct {
 	// MailText writes the letters, for a service that wants its own words or language. The link is
 	// the one thing a letter must contain. nil means short plain English.
 	MailText func(kind MailKind, link string) (subject, text string)
-	Links    Links // front-end paths
-	Logger   *slog.Logger
-	Now      func() time.Time
+	Links    Links            // front-end paths
+	Logger   *slog.Logger     // nil: slog.Default()
+	Now      func() time.Time // nil: time.Now; tests move the clock with it
 }
 
 // Links are the front-end paths the library puts in letters and redirects to.
@@ -222,6 +224,7 @@ func (c *Config) normalize() error {
 		if len(copied.Scopes) == 0 {
 			copied.Scopes = []string{"openid", "profile", "email"}
 		}
+		copied.Scopes = slices.Clone(copied.Scopes)
 		if !slices.Contains(copied.Scopes, "openid") { // without it the provider sends no ID token
 			return errors.New(`foxauth: OIDC.Scopes must include "openid"`)
 		}
@@ -230,6 +233,12 @@ func (c *Config) normalize() error {
 		}
 		c.OIDC = &copied
 	}
+
+	// Nobody could be believed to send the header, so it would silently never be used.
+	if c.ClientIPHeader != "" && len(c.TrustedProxies) == 0 {
+		return errors.New("foxauth: ClientIPHeader needs TrustedProxies, whose word about the visitor's address counts")
+	}
+	c.TrustedProxies = slices.Clone(c.TrustedProxies)
 
 	defaultDuration(&c.SessionTTL, 90*24*time.Hour)
 	defaultDuration(&c.InviteTTL, 7*24*time.Hour)
@@ -242,6 +251,9 @@ func (c *Config) normalize() error {
 	defaultString(&c.Links.Confirm, "/confirm")
 	defaultString(&c.Links.AfterLogin, "/")
 	defaultString(&c.Links.Login, "/login")
+	if err := c.Links.check(); err != nil {
+		return err
+	}
 
 	if c.MailText == nil {
 		_, host, _ := strings.Cut(c.PublicURL, "://")
@@ -252,6 +264,20 @@ func (c *Config) normalize() error {
 	}
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	return nil
+}
+
+// check refuses what is not a path on this site. The paths are appended to PublicURL, where "invite"
+// would become part of the host name, and browsers read "//name" as another site.
+func (l Links) check() error {
+	for _, p := range []struct{ name, path string }{
+		{"Invite", l.Invite}, {"Setup", l.Setup}, {"Reset", l.Reset},
+		{"Confirm", l.Confirm}, {"AfterLogin", l.AfterLogin}, {"Login", l.Login},
+	} {
+		if !strings.HasPrefix(p.path, "/") || strings.HasPrefix(p.path, "//") {
+			return fmt.Errorf("foxauth: Links.%s %q must start with exactly one slash", p.name, p.path)
+		}
 	}
 	return nil
 }

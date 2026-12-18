@@ -20,6 +20,7 @@ const (
 // MailKind says what a letter is about.
 type MailKind string
 
+// The letters the library sends. Config.MailText must have words for each of them.
 const (
 	MailReset             MailKind = "reset"              // the link chooses a new password
 	MailConfirm           MailKind = "confirm"            // the link confirms the address

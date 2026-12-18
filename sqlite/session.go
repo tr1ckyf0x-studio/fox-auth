@@ -10,6 +10,7 @@ import (
 	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
 )
 
+// CreateSession stores a session without asking how the person signed in; registration uses it.
 func (s *Store) CreateSession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO auth_sessions (id, user_id, token_hash, user_agent, created_at, last_seen, expires_at)
@@ -21,6 +22,7 @@ func (s *Store) CreateSession(ctx context.Context, userID string, sess foxauth.S
 	return nil
 }
 
+// CreatePasswordSession stores the session only while the verified hash is still the stored one.
 func (s *Store) CreatePasswordSession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passwordHash string) error {
 	return s.insertSessionWhile(ctx, userID, sess, tokenHash,
 		`SELECT 1 FROM auth_users WHERE id = ? AND password_hash = ?`, userID, passwordHash)
@@ -96,6 +98,7 @@ func (s *Store) TouchSession(ctx context.Context, id string, lastSeen, expiresAt
 	return nil
 }
 
+// Sessions lists a user's sessions, the most recently used first, expired ones included.
 func (s *Store) Sessions(ctx context.Context, userID string) ([]foxauth.Session, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+sessionColumns+` FROM auth_sessions WHERE user_id = ? ORDER BY last_seen DESC, created_at DESC, id`, userID)
@@ -117,6 +120,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]foxauth.Session,
 	return list, nil
 }
 
+// DeleteSession needs the owner's id as well, so nobody can end another person's session.
 func (s *Store) DeleteSession(ctx context.Context, userID, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ? AND id = ?`, userID, id)
 	if err != nil {
@@ -128,6 +132,7 @@ func (s *Store) DeleteSession(ctx context.Context, userID, id string) error {
 	return nil
 }
 
+// DeleteSessionsExcept ends all the user's sessions but one.
 func (s *Store) DeleteSessionsExcept(ctx context.Context, userID, keepID string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?`, userID, keepID); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete other sessions: %w", err)

@@ -12,7 +12,7 @@ import (
 
 const (
 	maxUsernameLength = 32 // as in usernamePattern
-	// maxNumberedNames is how many names are tried, "vlad" and "vlad-2" to "vlad-20", before a random one.
+	// maxNumberedNames is how many names are tried, "otto" and "otto-2" to "otto-20", before a random one.
 	maxNumberedNames = 20
 )
 

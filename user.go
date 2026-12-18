@@ -13,17 +13,17 @@ import (
 type Identifier string
 
 const (
-	ByUsername Identifier = "username"
-	ByEmail    Identifier = "email"
+	ByUsername Identifier = "username" // an email address is optional then
+	ByEmail    Identifier = "email"    // accounts have no username then
 )
 
 // Registration says who may create an account.
 type Registration string
 
 const (
-	Open       Registration = "open"
-	InviteOnly Registration = "invite"
-	Closed     Registration = "closed"
+	Open       Registration = "open"   // anybody
+	InviteOnly Registration = "invite" // whoever has an invite
+	Closed     Registration = "closed" // nobody but the first admin, see SetupLink
 )
 
 // Role is what an account may do inside the service.
@@ -31,7 +31,7 @@ type Role string
 
 const (
 	RoleUser  Role = "user"
-	RoleAdmin Role = "admin"
+	RoleAdmin Role = "admin" // may use the /admin routes and what RequireAdmin guards
 )
 
 // User is an account. Username or email may be empty, depending on Config.Identifier; an account
@@ -57,6 +57,7 @@ type NewUser struct {
 	FixedRole bool
 }
 
+// What a username or an address is refused for, see normalizeUsername and normalizeEmail.
 var (
 	ErrInvalidUsername = errors.New("foxauth: invalid username")
 	ErrInvalidEmail    = errors.New("foxauth: invalid email")

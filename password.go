@@ -14,6 +14,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// What a password is refused for: under 10 characters or over 256 bytes.
 var (
 	ErrPasswordTooShort = errors.New("foxauth: password is too short")
 	ErrPasswordTooLong  = errors.New("foxauth: password is too long")

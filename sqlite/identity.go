@@ -7,6 +7,7 @@ import (
 	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
 )
 
+// UserByIdentity finds the account of a person at an OIDC provider.
 func (s *Store) UserByIdentity(ctx context.Context, issuer, subject string) (foxauth.User, error) {
 	return s.userWhere(ctx, `id = (SELECT user_id FROM auth_identities WHERE issuer = ? AND subject = ?)`, issuer, subject)
 }
@@ -31,6 +32,7 @@ func identityTaken(ctx context.Context, q queryer, n foxauth.NewUser) bool {
 	return err == nil && taken
 }
 
+// CreateIdentitySession stores the session only while the account still has the identity.
 func (s *Store) CreateIdentitySession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, issuer, subject string) error {
 	return s.insertSessionWhile(ctx, userID, sess, tokenHash,
 		`SELECT 1 FROM auth_identities WHERE user_id = ? AND issuer = ? AND subject = ?`, userID, issuer, subject)

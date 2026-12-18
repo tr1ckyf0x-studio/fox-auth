@@ -2,6 +2,7 @@ package foxauth_test
 
 import (
 	"bytes"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ func TestNewRejects(t *testing.T) {
 		{"plain http", func(c *foxauth.Config) { c.PublicURL = "http://example.com" }, "PublicURL"},
 		{"path in PublicURL", func(c *foxauth.Config) { c.PublicURL = "https://example.com/app" }, "PublicURL"},
 		{"address no passkey can be bound to", func(c *foxauth.Config) { c.PublicURL = "https://192.0.2.1" }, "PublicURL"},
+		{"host without a domain", func(c *foxauth.Config) { c.PublicURL = "https://intranet" }, "PublicURL"},
+		{"host in another script", func(c *foxauth.Config) { c.PublicURL = "https://müller.example" }, "PublicURL"},
 		{"unknown Identifier", func(c *foxauth.Config) { c.Identifier = "phone" }, "Identifier"},
 		{"unknown Registration", func(c *foxauth.Config) { c.Registration = "friends" }, "Registration"},
 		{"email and open without Mailer", func(c *foxauth.Config) {
@@ -44,6 +47,13 @@ func TestNewRejects(t *testing.T) {
 		{"OIDC without a host", func(c *foxauth.Config) {
 			c.OIDC = &foxauth.OIDCConfig{Issuer: "https:///app", ClientID: "id"}
 		}, "OIDC.Issuer"},
+		{"ClientIPHeader without TrustedProxies", func(c *foxauth.Config) { c.ClientIPHeader = "X-Real-IP" }, "ClientIPHeader"},
+		{"Invite link without a slash", func(c *foxauth.Config) { c.Links.Invite = "invite" }, "Links.Invite"},
+		{"Setup link to another site", func(c *foxauth.Config) { c.Links.Setup = "https://example.org/setup" }, "Links.Setup"},
+		{"Reset link without a slash", func(c *foxauth.Config) { c.Links.Reset = "reset" }, "Links.Reset"},
+		{"Confirm link without a slash", func(c *foxauth.Config) { c.Links.Confirm = "#confirm" }, "Links.Confirm"},
+		{"AfterLogin that browsers read as a host", func(c *foxauth.Config) { c.Links.AfterLogin = "//example.org" }, "Links.AfterLogin"},
+		{"Login that browsers read as a host", func(c *foxauth.Config) { c.Links.Login = "//login" }, "Links.Login"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,6 +130,27 @@ func TestNewDefaults(t *testing.T) {
 	}
 	if cfg.OIDC.GroupsClaim != "" {
 		t.Error("New changed the caller's OIDCConfig")
+	}
+}
+
+// A caller that reuses its slices must not change whom a running service trusts.
+func TestNewCopiesSlices(t *testing.T) {
+	cfg := foxauth.Config{
+		PublicURL:      "https://example.com",
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
+		OIDC:           &foxauth.OIDCConfig{Issuer: "https://idp.example.com", ClientID: "id", Scopes: []string{"openid", "groups"}},
+	}
+	a, err := foxauth.New(t.Context(), cfg, stubStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.TrustedProxies[0] = netip.MustParsePrefix("0.0.0.0/0")
+	cfg.OIDC.Scopes[1] = "email"
+	if got := a.Config().TrustedProxies[0].String(); got != "10.0.0.2/32" {
+		t.Errorf("TrustedProxies became %s", got)
+	}
+	if got := a.Config().OIDC.Scopes[1]; got != "groups" {
+		t.Errorf("Scopes became %s", got)
 	}
 }
 

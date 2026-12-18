@@ -42,6 +42,7 @@ func (s *Store) exists(ctx context.Context, query string, args ...any) (bool, er
 	return found, err
 }
 
+// PasskeyCredentials lists a user's passkeys with what is needed to check a sign-in, oldest first.
 func (s *Store) PasskeyCredentials(ctx context.Context, userID string) ([]foxauth.StoredPasskey, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, created_at, last_used, credential_id, credential
@@ -69,6 +70,7 @@ func (s *Store) PasskeyCredentials(ctx context.Context, userID string) ([]foxaut
 	return list, nil
 }
 
+// Passkeys lists a user's passkeys, oldest first.
 func (s *Store) Passkeys(ctx context.Context, userID string) ([]foxauth.Passkey, error) {
 	stored, err := s.PasskeyCredentials(ctx, userID)
 	if err != nil {
@@ -81,6 +83,7 @@ func (s *Store) Passkeys(ctx context.Context, userID string) ([]foxauth.Passkey,
 	return list, nil
 }
 
+// UpdatePasskey stores what a sign-in changed.
 func (s *Store) UpdatePasskey(ctx context.Context, id string, credential []byte, lastUsed time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE auth_passkeys SET credential = ?, last_used = ? WHERE id = ?`,
 		credential, lastUsed.Unix(), id)
@@ -93,6 +96,7 @@ func (s *Store) UpdatePasskey(ctx context.Context, id string, credential []byte,
 	return nil
 }
 
+// DeletePasskey needs the owner's id as well, so nobody can delete another person's passkey.
 func (s *Store) DeletePasskey(ctx context.Context, userID, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_passkeys WHERE user_id = ? AND id = ?`, userID, id)
 	if err != nil {
@@ -104,6 +108,7 @@ func (s *Store) DeletePasskey(ctx context.Context, userID, id string) error {
 	return nil
 }
 
+// CreatePasskeySession stores the session only while the user still has the passkey.
 func (s *Store) CreatePasskeySession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passkeyID string) error {
 	return s.insertSessionWhile(ctx, userID, sess, tokenHash,
 		`SELECT 1 FROM auth_passkeys WHERE user_id = ? AND id = ?`, userID, passkeyID)
