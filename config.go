@@ -57,6 +57,13 @@ type Auth struct {
 
 	sweepMu   sync.Mutex
 	lastSweep time.Time // when expired sessions were last deleted
+
+	mux *http.ServeMux // every route under /api/auth/, see http.go
+
+	// Guesses at passwords are limited per account and per address, see login.
+	byAccount, byAddress *limiter
+	// verify is verifyPassword; tests replace it to count password checks.
+	verify func(hash, password string) (ok, outdated bool, err error)
 }
 
 // New checks cfg, fills in the defaults and returns the Auth.
@@ -73,7 +80,17 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 	if err := csrf.AddTrustedOrigin(cfg.PublicURL); err != nil {
 		return nil, fmt.Errorf("foxauth: PublicURL as a trusted origin: %w", err)
 	}
-	return &Auth{cfg: cfg, store: store, csrf: csrf}, nil
+	a := &Auth{
+		cfg:       cfg,
+		store:     store,
+		csrf:      csrf,
+		mux:       http.NewServeMux(),
+		byAccount: newLimiter(cfg.Now, maxAccountAttempts, attemptWindow),
+		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
+		verify:    verifyPassword,
+	}
+	a.registerRoutes()
+	return a, nil
 }
 
 // normalize works on its own copy of the config, so the caller's value is never changed.

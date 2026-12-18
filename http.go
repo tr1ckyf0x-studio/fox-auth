@@ -1,0 +1,320 @@
+package foxauth
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// apiPrefix is where every route lives. A service mounts Handler there.
+const apiPrefix = "/api/auth"
+
+const maxBodyBytes = 64 << 10
+
+// Handler serves the JSON API under /api/auth/. It wraps itself in Middleware, so mounting it
+// inside a service that already uses Middleware is fine.
+func (a *Auth) Handler() http.Handler {
+	return noStore(a.Middleware(http.HandlerFunc(a.dispatch)))
+}
+
+// noStore keeps browsers and proxies from caching anything: every answer is about one person.
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Routes are added in registerRoutes (here and in the files of later features) with one of three
+// helpers, which say who may call them. The pattern is the usual "METHOD /path", without the prefix.
+
+// public routes are open to visitors.
+func (a *Auth) public(pattern string, h http.HandlerFunc) { a.mux.Handle(prefixed(pattern), h) }
+
+// member routes need a signed-in user.
+func (a *Auth) member(pattern string, h http.HandlerFunc) {
+	a.mux.Handle(prefixed(pattern), a.RequireUser(h))
+}
+
+// admin routes need a signed-in admin.
+func (a *Auth) admin(pattern string, h http.HandlerFunc) {
+	a.mux.Handle(prefixed(pattern), a.RequireAdmin(h))
+}
+
+func prefixed(pattern string) string {
+	method, path, _ := strings.Cut(pattern, " ")
+	return method + " " + apiPrefix + path
+}
+
+func (a *Auth) registerRoutes() {
+	a.public("GET /config", a.handleConfig)
+	a.member("GET /me", a.handleMe)
+	a.public("POST /login", a.handleLogin)
+	a.public("POST /logout", a.handleLogout)
+}
+
+// dispatch hands the request to the mux, but answers in JSON where the mux would answer
+// in plain text: for a path nobody serves and for a method the path does not take.
+func (a *Auth) dispatch(w http.ResponseWriter, r *http.Request) {
+	h, pattern := a.mux.Handler(r)
+	if pattern != "" {
+		h.ServeHTTP(w, r)
+		return
+	}
+	// No route matched; the mux's own handler says whether it is a 404 or a 405.
+	var p statusProbe
+	p.header = make(http.Header)
+	h.ServeHTTP(&p, r)
+	if allow := p.header.Get("Allow"); allow != "" {
+		w.Header().Set("Allow", allow)
+	}
+	if p.status == http.StatusMethodNotAllowed {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	writeError(w, http.StatusNotFound, "not_found")
+}
+
+// statusProbe records the status and headers of an answer and discards its body.
+type statusProbe struct {
+	header http.Header
+	status int
+}
+
+func (p *statusProbe) Header() http.Header         { return p.header }
+func (p *statusProbe) Write(b []byte) (int, error) { return len(b), nil }
+func (p *statusProbe) WriteHeader(status int)      { p.status = status }
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]string{"error": code})
+}
+
+// fail answers 500 and logs the cause. The cause never reaches the client, and callers
+// must keep passwords and hashes out of it.
+func (a *Auth) fail(w http.ResponseWriter, r *http.Request, what string, err error) {
+	// A client that went away is not the server's problem and not worth a log line.
+	if r.Context().Err() == nil {
+		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: "+what, "error", err)
+	}
+	writeError(w, http.StatusInternalServerError, "internal")
+}
+
+// readJSON decodes the body into dst. It refuses unknown fields, more than one value and
+// bodies over 64 KB; on any of those it has already answered 400 and returns false.
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil || dec.More() {
+		writeError(w, http.StatusBadRequest, "bad_request")
+		return false
+	}
+	return true
+}
+
+// apiUser is how a user looks to the front end. It is its own type so that the JSON
+// contract does not change when User gains a field.
+type apiUser struct {
+	ID             string `json:"id"`
+	Username       string `json:"username"`
+	Email          string `json:"email"`
+	EmailConfirmed bool   `json:"email_confirmed"`
+	DisplayName    string `json:"display_name"`
+	Role           Role   `json:"role"`
+	HasPassword    bool   `json:"has_password"`
+	CreatedAt      string `json:"created_at"`
+}
+
+func newAPIUser(u User) apiUser {
+	return apiUser{
+		ID:             u.ID,
+		Username:       u.Username,
+		Email:          u.Email,
+		EmailConfirmed: u.EmailConfirmed,
+		DisplayName:    u.DisplayName,
+		Role:           u.Role,
+		HasPassword:    u.HasPassword,
+		CreatedAt:      u.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (a *Auth) handleConfig(w http.ResponseWriter, r *http.Request) {
+	type oidc struct {
+		Name string `json:"name"`
+	}
+	var provider *oidc
+	if o := a.cfg.OIDC; o != nil {
+		provider = &oidc{Name: o.Name}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Identifier   Identifier   `json:"identifier"`
+		Registration Registration `json:"registration"`
+		OIDC         *oidc        `json:"oidc"`
+		Email        bool         `json:"email"`
+	}{a.cfg.Identifier, a.cfg.Registration, provider, a.cfg.Mailer != nil})
+}
+
+func (a *Auth) handleMe(w http.ResponseWriter, r *http.Request) {
+	u, _ := UserFrom(r.Context()) // member: RequireUser has checked
+	writeJSON(w, http.StatusOK, newAPIUser(u))
+}
+
+// dummyHash is checked when there is no password to check, so that an unknown account costs the
+// same time as a known one. It is made on first use: hashing takes a moment and most programs
+// that import the library never get a failed sign-in.
+var dummyHash = sync.OnceValue(func() string {
+	h, err := hashPassword("foxauth: nobody has this password")
+	if err != nil {
+		panic(err) // only when the system has no randomness
+	}
+	return h
+})
+
+func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Login, Password string }
+	if !readJSON(w, r, &req) {
+		return
+	}
+
+	// Both counts are taken before the password is looked at, see limiter.take. The account key
+	// is the login whether or not such an account exists, so a refusal tells nothing about it.
+	addrKey := addressKey(a.clientIP(r))
+	accountKey := "account:" + a.accountKey(req.Login)
+	var retry time.Duration
+	var ok bool
+	if ok, retry = a.byAddress.take(addrKey); ok {
+		ok, retry = a.byAccount.take(accountKey)
+	}
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int((retry+time.Second-1)/time.Second))))
+		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
+		return
+	}
+
+	user, hash, err := a.userForLogin(r, req.Login)
+	if err != nil {
+		a.fail(w, r, "look up user at login", err)
+		return
+	}
+	// Without a user or a password the check still runs, against a hash nobody can match.
+	unknown := hash == ""
+	if unknown {
+		hash = dummyHash()
+	}
+	match, outdated, err := a.verify(hash, req.Password)
+	if err != nil {
+		// A stored hash we cannot read is a fault of ours, but the visitor learns only that it failed.
+		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: unreadable password hash", "user", user.ID)
+		match = false
+	}
+	if !match || unknown {
+		writeError(w, http.StatusUnauthorized, "invalid_credentials")
+		return
+	}
+
+	if outdated {
+		a.upgradeHash(r, user.ID, req.Password)
+	}
+	// Signing in again replaces the session this browser had instead of leaving it to expire.
+	if old, ok := sessionFrom(r.Context()); ok {
+		if oldUser, ok := UserFrom(r.Context()); ok {
+			if err := a.store.DeleteSession(r.Context(), oldUser.ID, old.ID); err != nil && !errors.Is(err, ErrNotFound) {
+				a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
+			}
+		}
+	}
+	if err := a.startSession(w, r, user.ID); err != nil {
+		a.fail(w, r, "start session", err)
+		return
+	}
+	// A right password was no guess: it must not eat the address's allowance (a shared office
+	// address signs many people in) and it clears the account's count.
+	a.byAccount.reset(accountKey)
+	a.byAddress.giveBack(addrKey)
+	writeJSON(w, http.StatusOK, newAPIUser(user))
+}
+
+// accountKey is the login in the shape the account would be stored in. A login that cannot be
+// an account at all is kept as typed (shortened), so the limit still applies to it.
+func (a *Auth) accountKey(login string) string {
+	if norm, err := a.normalizeLogin(login); err == nil {
+		return norm
+	}
+	login = strings.ToLower(strings.TrimSpace(login))
+	return "invalid:" + login[:min(len(login), 128)]
+}
+
+// normalizeLogin applies the rule of the configured identifier: a username only, or an email only.
+func (a *Auth) normalizeLogin(login string) (string, error) {
+	if a.cfg.Identifier == ByEmail {
+		return normalizeEmail(login)
+	}
+	return normalizeUsername(login)
+}
+
+// userForLogin finds the account for a login and its password hash. A login that matches no
+// account gives an empty hash and no error; so does an account without a password.
+func (a *Auth) userForLogin(r *http.Request, login string) (User, string, error) {
+	norm, err := a.normalizeLogin(login)
+	if err != nil {
+		return User{}, "", nil
+	}
+	find := a.store.UserByUsername
+	if a.cfg.Identifier == ByEmail {
+		find = a.store.UserByEmail
+	}
+	user, err := find(r.Context(), norm)
+	if errors.Is(err, ErrNotFound) {
+		return User{}, "", nil
+	}
+	if err != nil {
+		return User{}, "", err
+	}
+	hash, err := a.store.PasswordHash(r.Context(), user.ID)
+	if errors.Is(err, ErrNotFound) { // deleted just now
+		return User{}, "", nil
+	}
+	return user, hash, err
+}
+
+// upgradeHash stores the password under today's parameters. The sign-in has succeeded
+// whatever happens here, so a failure is only logged.
+func (a *Auth) upgradeHash(r *http.Request, userID, password string) {
+	hash, err := hashPassword(password)
+	if err == nil {
+		err = a.store.SetPasswordHash(r.Context(), userID, hash)
+	}
+	if err != nil {
+		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: upgrade password hash", "user", userID, "error", err)
+	}
+}
+
+func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if sess, ok := sessionFrom(r.Context()); ok {
+		if u, ok := UserFrom(r.Context()); ok {
+			if err := a.store.DeleteSession(r.Context(), u.ID, sess.ID); err != nil && !errors.Is(err, ErrNotFound) {
+				a.fail(w, r, "end session", err)
+				return
+			}
+		}
+	}
+	// Cleared even for a visitor: a stale cookie has no use.
+	http.SetCookie(w, &http.Cookie{
+		Name:     a.cookieName(),
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   a.secureCookie(),
+		SameSite: http.SameSiteLaxMode,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}

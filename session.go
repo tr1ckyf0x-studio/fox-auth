@@ -2,7 +2,6 @@ package foxauth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -33,6 +32,8 @@ const (
 type (
 	userKey    struct{}
 	sessionKey struct{}
+	// checkedKey marks a request Middleware has already looked at, signed in or not.
+	checkedKey struct{}
 )
 
 // sessionFrom returns the session the request came with, marked Current.
@@ -66,8 +67,14 @@ func (a *Auth) secureCookie() bool { return strings.HasPrefix(a.cfg.PublicURL, "
 // Middleware puts the signed-in user, if there is one, into the request context.
 // A missing, malformed or expired cookie is simply a visitor. It also refuses
 // cross-site requests that change something, so wrap every route with it.
+// Handler wraps itself in it, so a request that has been through it once passes untouched:
+// a service may wrap everything and still mount the handler.
 func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(checkedKey{}) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if err := a.csrf.Check(r); err != nil {
 			writeError(w, http.StatusForbidden, "cross_site")
 			return
@@ -82,11 +89,12 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, "internal")
 			return
 		}
+		ctx := context.WithValue(r.Context(), checkedKey{}, true)
 		if ok {
-			ctx := context.WithValue(r.Context(), userKey{}, user)
-			r = r.WithContext(context.WithValue(ctx, sessionKey{}, sess))
+			ctx = context.WithValue(ctx, userKey{}, user)
+			ctx = context.WithValue(ctx, sessionKey{}, sess)
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -196,10 +204,4 @@ func truncateUserAgent(s string) string {
 		s = s[:maxUserAgent]
 	}
 	return strings.ToValidUTF8(s, "") // the cut may have split a character
-}
-
-func writeError(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }

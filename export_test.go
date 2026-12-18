@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/netip"
+	"time"
 )
 
 // Bridges for the external test package; compiled only in tests.
@@ -33,3 +34,23 @@ func StartSession(a *Auth, w http.ResponseWriter, r *http.Request, userID string
 func (a *Auth) ClientIP(r *http.Request) netip.Addr { return a.clientIP(r) }
 
 func SessionFrom(ctx context.Context) (Session, bool) { return sessionFrom(ctx) }
+
+// SetVerify replaces the password check, to count how often it runs.
+func (a *Auth) SetVerify(f func(hash, password string) (ok, outdated bool, err error)) { a.verify = f }
+
+type Limiter = limiter
+
+var (
+	NewLimiter = newLimiter
+	AddressKey = addressKey
+)
+
+func (l *limiter) Take(key string) (bool, time.Duration) { return l.take(key) }
+func (l *limiter) GiveBack(key string)                   { l.giveBack(key) }
+func (l *limiter) Reset(key string)                      { l.reset(key) }
+
+func (l *limiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.entries)
+}

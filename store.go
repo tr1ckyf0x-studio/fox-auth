@@ -21,6 +21,8 @@ type Store interface {
 	UserByEmail(ctx context.Context, email string) (User, error)
 	// PasswordHash is empty for an account without a password.
 	PasswordHash(ctx context.Context, userID string) (string, error)
+	// SetPasswordHash replaces the hash of an existing user; an unknown id is ErrNotFound.
+	SetPasswordHash(ctx context.Context, userID, hash string) error
 	Users(ctx context.Context) ([]User, error)
 	DeleteUser(ctx context.Context, id string) error
 	CountAdmins(ctx context.Context) (int, error)

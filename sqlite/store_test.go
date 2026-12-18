@@ -253,3 +253,20 @@ func TestConcurrentSameUsernameWithoutImmediateTx(t *testing.T) {
 		t.Errorf("%d creations succeeded, want exactly 1", created)
 	}
 }
+
+func TestSetPasswordHash(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	if _, err := s.CreateUser(ctx, newUser("u1", "fox", "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPasswordHash(ctx, "u1", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := s.PasswordHash(ctx, "u1"); err != nil || h != "new" {
+		t.Errorf("PasswordHash = %q, %v", h, err)
+	}
+	if err := s.SetPasswordHash(ctx, "nobody", "x"); !errors.Is(err, foxauth.ErrNotFound) {
+		t.Errorf("unknown user: %v", err)
+	}
+}

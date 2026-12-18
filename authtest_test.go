@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -59,7 +61,10 @@ func newTestAuth(t *testing.T, tweak func(*foxauth.Config)) *testEnv {
 		Mailer: &recordingMailer{},
 		Mux:    http.NewServeMux(),
 	}
-	cfg := foxauth.Config{PublicURL: "http://localhost", Now: env.Clock.Now, Mailer: env.Mailer}
+	cfg := foxauth.Config{
+		PublicURL: "http://localhost", Now: env.Clock.Now, Mailer: env.Mailer,
+		Logger: slog.New(slog.DiscardHandler), // tests that look at the log bring their own
+	}
 	if tweak != nil {
 		tweak(&cfg)
 	}
@@ -90,6 +95,8 @@ func newTestAuth(t *testing.T, tweak func(*foxauth.Config)) *testEnv {
 	})
 	env.Mux.Handle("GET /private", env.Auth.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
 	env.Mux.Handle("GET /admin", env.Auth.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+	// The service wraps everything in Middleware, so this also covers Handler's own wrapping.
+	env.Mux.Handle("/api/auth/", env.Auth.Handler())
 	env.Mux.HandleFunc("POST /post", func(w http.ResponseWriter, r *http.Request) {})
 	return env
 }
@@ -198,4 +205,13 @@ func (s *countingStore) SessionUser(ctx context.Context, tokenHash []byte) (foxa
 		return foxauth.Session{}, foxauth.User{}, io.ErrUnexpectedEOF
 	}
 	return s.Store.SessionUser(ctx, tokenHash)
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }
