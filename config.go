@@ -66,6 +66,8 @@ type Auth struct {
 	byInvite *limiter
 	// verify is verifyPassword; tests replace it to count password checks.
 	verify func(hash, password string) (ok, outdated bool, err error)
+	// hash is hashPassword; tests replace it to count hashes.
+	hash func(password string) (string, error)
 }
 
 // New checks cfg, fills in the defaults and returns the Auth.
@@ -91,6 +93,7 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byInvite:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		verify:    verifyPassword,
+		hash:      hashPassword,
 	}
 	a.registerRoutes()
 	return a, nil

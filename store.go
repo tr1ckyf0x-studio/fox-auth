@@ -12,6 +12,10 @@ var (
 	// ErrUsed means a one-time secret cannot be spent: it was spent before, has expired or is unknown.
 	ErrUsed = errors.New("foxauth: already used")
 
+	// ErrOnRegister wraps what the service's OnRegister hook returned, so that an error of the
+	// hook is never taken for the store's own answer, whatever it wraps.
+	ErrOnRegister = errors.New("foxauth: OnRegister failed")
+
 	// ErrUsernameTaken and ErrEmailTaken say which value it was; both are also ErrTaken.
 	ErrUsernameTaken error = takenError{"foxauth: username is already taken"}
 	ErrEmailTaken    error = takenError{"foxauth: email is already taken"}

@@ -61,3 +61,6 @@ func (a *Auth) Route(pattern string, h http.HandlerFunc) { a.public(pattern, h) 
 func (a *Auth) Fail(w http.ResponseWriter, r *http.Request, what string, err error) {
 	a.fail(w, r, what, err)
 }
+
+// SetHash replaces the password hashing, to count how often it runs.
+func (a *Auth) SetHash(f func(password string) (string, error)) { a.hash = f }

@@ -274,8 +274,12 @@ func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) e
 }
 
 func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	return countAdmins(ctx, s.db)
+}
+
+func countAdmins(ctx context.Context, q queryer) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = ?`, string(foxauth.RoleAdmin)).Scan(&n)
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = ?`, string(foxauth.RoleAdmin)).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("foxauth/sqlite: count admins: %w", err)
 	}

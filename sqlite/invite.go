@@ -140,10 +140,9 @@ func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []by
 		}
 		if setup {
 			// Checked here, with the write lock held, so two setup links cannot both make an admin.
-			var admins int
-			err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = ?`, string(foxauth.RoleAdmin)).Scan(&admins)
+			admins, err := countAdmins(ctx, tx)
 			if err != nil {
-				return foxauth.User{}, fmt.Errorf("foxauth/sqlite: count admins: %w", err)
+				return foxauth.User{}, err
 			}
 			if admins > 0 {
 				return foxauth.User{}, foxauth.ErrUsed
@@ -161,7 +160,7 @@ func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []by
 	}
 	if s.opts.OnRegister != nil {
 		if err := s.opts.OnRegister(ctx, tx, u, data); err != nil {
-			return foxauth.User{}, fmt.Errorf("foxauth/sqlite: OnRegister: %w", err)
+			return foxauth.User{}, fmt.Errorf("%w: %w", foxauth.ErrOnRegister, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,5 +492,121 @@ func TestSuccessfulRegistrationsDoNotEatTheAllowance(t *testing.T) {
 		if status, body, _ := env.Register(reg("", fmt.Sprintf("user%02d", i))); status != http.StatusCreated {
 			t.Fatalf("registration %d: %d %s", i, status, body)
 		}
+	}
+}
+
+func TestGoodChecksDoNotEatTheAllowance(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.InviteOnly))
+	_, token := env.newInvite(foxauth.NewInvite{})
+	for i := range 35 {
+		if status, body, _ := env.Post("/api/auth/invite/check", fmt.Sprintf(`{"token":%q}`, token)); status != http.StatusOK {
+			t.Fatalf("check %d: %d %s", i, status, body)
+		}
+	}
+	if status, body, _ := env.Register(reg(token, "fox")); status != http.StatusCreated {
+		t.Fatalf("registration after many checks: %d %s", status, body)
+	}
+}
+
+func TestBadChecksStillRunIntoTheLimit(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.InviteOnly))
+	for range 30 {
+		env.Post("/api/auth/invite/check", `{"token":"guess"}`)
+	}
+	status, body, _ := env.Post("/api/auth/invite/check", `{"token":"guess"}`)
+	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+}
+
+// A hook's error is the service's, whatever it wraps: it must never pass for the store's own answer.
+func TestOnRegisterErrorsAreAlwaysInternal(t *testing.T) {
+	for name, cause := range map[string]error{
+		"not found":      foxauth.ErrNotFound,
+		"username taken": foxauth.ErrUsernameTaken,
+		"email taken":    foxauth.ErrEmailTaken,
+		"used":           foxauth.ErrUsed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs syncBuilder
+			opts := sqlite.Options{OnRegister: func(context.Context, *sql.Tx, foxauth.User, json.RawMessage) error {
+				return fmt.Errorf("hook says: %w", cause)
+			}}
+			env := newTestAuthWith(t, func(c *foxauth.Config) {
+				c.Registration = foxauth.Open
+				c.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			}, opts, "&_txlock=immediate")
+			status, body, _ := env.Register(reg("", "fox"))
+			wantError(t, status, body, http.StatusInternalServerError, "internal")
+			if !strings.Contains(logs.String(), "hook says") {
+				t.Errorf("the cause was not logged: %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestRegisterFaultGivesTheAttemptBack(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.Open))
+	env.DB.Exec(`DROP TABLE auth_sessions`) // the new session cannot be made
+	for i := range 32 {
+		if status, _, _ := env.Register(reg("", fmt.Sprintf("user%02d", i))); status != http.StatusInternalServerError {
+			t.Fatalf("attempt %d answered %d, want 500", i, status)
+		}
+	}
+}
+
+func TestRegisterKeepsTheOldSessionWhenTheNewOneFails(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.Open))
+	env.Login(env.AddUser("old", foxauth.RoleUser))
+	env.DB.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	if status, _, _ := env.Register(reg("", "fresh")); status != http.StatusInternalServerError {
+		t.Fatalf("answered %d, want 500", status)
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {
+		t.Fatalf("%d sessions, the old one should stay", n)
+	}
+}
+
+func TestPasswordIsHashedOnlyForAValidInvite(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.InviteOnly))
+	var hashes atomic.Int32
+	env.Auth.SetHash(func(p string) (string, error) {
+		hashes.Add(1)
+		return foxauth.HashPassword(p)
+	})
+	if status, _, _ := env.Register(reg("nonsense", "fox")); status != http.StatusNotFound {
+		t.Fatalf("answered %d", status)
+	}
+	if n := hashes.Load(); n != 0 {
+		t.Fatalf("hashed %d times for an unknown invite", n)
+	}
+	_, token := env.newInvite(foxauth.NewInvite{})
+	if status, _, _ := env.Register(reg(token, "fox")); status != http.StatusCreated {
+		t.Fatalf("answered %d", status)
+	}
+	if n := hashes.Load(); n != 1 {
+		t.Errorf("hashed %d times for a valid one", n)
+	}
+}
+
+// Registration and sign-in have separate allowances, in both directions.
+func TestRegisterAndLoginLimitsAreSeparate(t *testing.T) {
+	env := newTestAuth(t, withMode(foxauth.Open))
+	env.AddPasswordUser("vlad", "")
+	for range 30 {
+		env.PostLogin("nobody", "wrong password")
+	}
+	if status, _, _ := env.PostLogin("nobody", "wrong password"); status != http.StatusTooManyRequests {
+		t.Fatalf("login not limited: %d", status)
+	}
+	if status, body, _ := env.Register(reg("", "fox")); status != http.StatusCreated {
+		t.Fatalf("registration after exhausted logins: %d %s", status, body)
+	}
+
+	env2 := newTestAuth(t, withMode(foxauth.InviteOnly))
+	env2.AddPasswordUser("vlad", "")
+	for range 30 {
+		env2.Register(reg("guess", "fox"))
+	}
+	if status, _, _ := env2.PostLogin("vlad", goodPassword); status != http.StatusOK {
+		t.Fatalf("login after exhausted registrations: %d", status)
 	}
 }

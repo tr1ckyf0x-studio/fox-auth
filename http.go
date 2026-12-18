@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +55,7 @@ func (a *Auth) registerRoutes() {
 	a.member("GET /me", a.handleMe)
 	a.public("POST /login", a.handleLogin)
 	a.public("POST /logout", a.handleLogout)
+	a.registerRegistrationRoutes()
 	a.registerInviteRoutes()
 }
 
@@ -258,8 +258,7 @@ func (a *Auth) takeLoginAttempts(w http.ResponseWriter, addrKey, accountKey stri
 		}
 	}
 	if !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int((retry+time.Second-1)/time.Second))))
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
+		tooManyAttempts(w, retry)
 	}
 	return ok
 }
