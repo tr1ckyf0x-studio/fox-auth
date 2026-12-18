@@ -85,9 +85,13 @@ func (in NewInvite) check() error {
 }
 
 // SetupLink makes the link that turns whoever opens it into the first admin, for a service
-// that has just been installed. It returns "" once an admin exists. A new link replaces the
-// previous one. Setup links are accepted even when registration is Closed, and they are
-// refused again at registration if an admin has appeared since.
+// that has just been installed. It returns "" once an admin exists. Setup links are accepted
+// even when registration is Closed, and they are refused again at registration if an admin has
+// appeared since.
+//
+// Calling it again replaces the previous link. A service that calls it at every start therefore
+// also ends a first admin's registration that is still waiting for its letter to be opened; the
+// new link, which such a service writes to its log, lets them start over.
 //
 // Where people sign in by email and there is a Mailer, the admin's account exists only once its
 // address is confirmed, like any other. The first admin therefore needs letters that arrive; if

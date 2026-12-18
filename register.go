@@ -69,22 +69,15 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	nu.PasswordHash = hash
 
-	// A good invite was no guess. Without one the attempt stays counted: nothing else would stop
-	// one visitor from making accounts, or sending letters, without end.
-	succeeded := func() {
-		if invite != nil {
-			a.byInvite.giveBack(key)
-		}
-	}
-
 	// Where the address is the login name and letters can be sent, there is no account before the
 	// address is confirmed, invited or not: an unconfirmed one might be somebody else's login.
+	// The attempt stays counted, also with a good invite: that is not spent yet, so one invite
+	// would do to send letters to any number of strangers.
 	if a.cfg.Identifier == ByEmail && a.cfg.Mailer != nil {
 		if err := a.askToConfirmRegistration(r.Context(), nu, invite); err != nil {
 			fail("put registration aside", err)
 			return
 		}
-		succeeded()
 		writeStatus(w, http.StatusAccepted, "confirm_email")
 		return
 	}
@@ -129,7 +122,11 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: confirm email after registration", "user", user.ID, "error", err)
 		}
 	}
-	succeeded()
+	// An invite that has just been spent was no guess. Without one the attempt stays counted:
+	// nothing else would stop one visitor from making accounts without end.
+	if invite != nil {
+		a.byInvite.giveBack(key)
+	}
 	writeJSON(w, http.StatusCreated, newAPIUser(user))
 }
 

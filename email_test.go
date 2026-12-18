@@ -637,18 +637,33 @@ func TestInvitedRegistrationOfATakenAddress(t *testing.T) {
 	env.wantConfirm(tokenIn(t, env.Letter("cat@example.com"), "/confirm"), "registered")
 }
 
-// As without letters: an invited registration is no guess, one without an invite stays counted.
+// Every registration that waits stays counted, an invited one too: the invite is not spent until
+// the address is confirmed, so it alone would let its holder write to any number of strangers.
 func TestPendingRegistrationsAndTheAllowance(t *testing.T) {
-	env := newTestAuth(t, openByEmail)
-	_, invite := env.newInvite(foxauth.NewInvite{})
-	for i := range 32 {
-		env.registerPending(invite, fmt.Sprintf("invited%d@example.com", i), goodPassword)
+	for name, newToken := range map[string]func(*testEnv) string{
+		"no token": func(*testEnv) string { return "" },
+		"invite": func(env *testEnv) string {
+			_, token := env.newInvite(foxauth.NewInvite{})
+			return token
+		},
+		"setup link": func(env *testEnv) string {
+			link, err := env.Auth.SetupLink(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tokenOf(t, link)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestAuth(t, openByEmail)
+			token := newToken(env)
+			for i := range 30 {
+				env.registerPending(token, fmt.Sprintf("user%d@example.com", i), goodPassword)
+			}
+			status, body, _ := env.Register(map[string]string{"token": token, "email": "more@example.com", "password": goodPassword})
+			wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+		})
 	}
-	for i := range 30 {
-		env.registerByEmail(fmt.Sprintf("user%d@example.com", i))
-	}
-	status, body, _ := env.Register(map[string]string{"email": "more@example.com", "password": goodPassword})
-	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
 }
 
 // Without a mailer nothing can be confirmed, so the invite is enough for an account.
