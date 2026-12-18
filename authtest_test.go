@@ -164,6 +164,15 @@ func (e *testEnv) QueryInt(query string, args ...any) int {
 	return n
 }
 
+// Exec changes the database behind the store's back. It reports with Error and not Fatal, because
+// the hooks of countingStore run in the server's goroutines.
+func (e *testEnv) Exec(query string) {
+	e.t.Helper()
+	if _, err := e.DB.Exec(query); err != nil {
+		e.t.Errorf("%s: %v", query, err)
+	}
+}
+
 type fakeClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -235,7 +244,21 @@ type countingStore struct {
 	touches, expiredSweeps atomic.Int32
 	failSessionUser        atomic.Bool
 	// If set, these run just before the call they name, for what may happen in between.
-	beforeRegister, beforePasskeySession func()
+	beforeRegister, beforePasskeySession, beforeAddPasskey, beforeUpdatePasskey func()
+}
+
+func (s *countingStore) AddPasskey(ctx context.Context, userID, passwordHash string, p foxauth.StoredPasskey) error {
+	if s.beforeAddPasskey != nil {
+		s.beforeAddPasskey()
+	}
+	return s.Store.AddPasskey(ctx, userID, passwordHash, p)
+}
+
+func (s *countingStore) UpdatePasskey(ctx context.Context, id string, credential []byte, lastUsed time.Time) error {
+	if s.beforeUpdatePasskey != nil {
+		s.beforeUpdatePasskey()
+	}
+	return s.Store.UpdatePasskey(ctx, id, credential, lastUsed)
 }
 
 func (s *countingStore) CreatePasskeySession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passkeyID string) error {

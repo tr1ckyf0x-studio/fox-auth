@@ -64,6 +64,9 @@ func newWebAuthn(cfg Config) (*webauthn.WebAuthn, error) {
 			UserVerification: protocol.VerificationRequired,
 		},
 		Timeouts: webauthn.TimeoutsConfig{Login: timeout, Registration: timeout},
+		// We request no extensions and read none, and refusing one that a browser reports anyway
+		// would fail a registration whose passkey is already on the device.
+		ExtensionsUnsolicitedOutputPolicy: protocol.UnsolicitedOutputPolicyIgnore,
 	})
 }
 
@@ -241,7 +244,14 @@ func (a *Auth) handleFinishPasskey(w http.ResponseWriter, r *http.Request) {
 	}
 	switch err := a.store.AddPasskey(r.Context(), user.ID, c.PasswordHash, p); {
 	case errors.Is(err, ErrNotFound): // the password was changed since the beginning, or the account is gone
-		writeError(w, http.StatusForbidden, "wrong_password")
+		switch _, err := a.store.UserByID(r.Context(), user.ID); {
+		case errors.Is(err, ErrNotFound):
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+		case err != nil:
+			a.fail(w, r, "find user", err)
+		default:
+			writeError(w, http.StatusForbidden, "wrong_password")
+		}
 	case errors.Is(err, ErrTaken):
 		writeError(w, http.StatusConflict, "passkey_exists")
 	case errors.Is(err, ErrTooManyPasskeys):
@@ -264,6 +274,11 @@ func (a *Auth) checkNewCredential(user User, session webauthn.SessionData, answe
 // handleBeginPasskeyLogin asks for no name: the browser offers the passkeys it has for this site,
 // and the chosen one says whose it is. So the answer cannot tell who has an account.
 func (a *Auth) handleBeginPasskeyLogin(w http.ResponseWriter, r *http.Request) {
+	// Never given back: a ceremony takes its place in the database whether or not it is finished.
+	if ok, retry := a.byPasskeyBegin.take(addressKey(a.clientIP(r))); !ok {
+		tooManyAttempts(w, retry)
+		return
+	}
 	// Anybody can leave ceremonies behind here, so the sweep must not wait for a sign-in.
 	a.sweepExpired(r.Context(), a.cfg.Now())
 	options, session, err := a.webauthn.BeginDiscoverableLogin()
@@ -326,8 +341,8 @@ func (a *Auth) handleFinishPasskeyLogin(w http.ResponseWriter, r *http.Request) 
 	if err := a.endCurrentSession(r); err != nil {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
 	}
-	// The person is signed in whatever happens here.
-	if err := a.savePasskeyUse(r.Context(), passkeyID, credential); err != nil {
+	// The person is signed in whatever happens here. ErrNotFound is a passkey deleted just now.
+	if err := a.savePasskeyUse(r.Context(), passkeyID, credential); err != nil && !errors.Is(err, ErrNotFound) {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: update passkey", "passkey", passkeyID, "error", err)
 	}
 	a.byAddress.giveBack(key)
@@ -413,7 +428,9 @@ func (a *Auth) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleDeletePasskey may delete the last one: only accounts with a password have passkeys.
+// handleDeletePasskey may delete the last one: only accounts with a password have passkeys. It
+// does not end the sessions that are already open, not even one the passkey started: that is
+// what POST /sessions/revoke-others is for.
 func (a *Auth) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 	user, _ := UserFrom(r.Context())
 	// DeletePasskey only touches the user's own passkeys, so another person's id is just unknown.

@@ -309,12 +309,44 @@ func TestPasskeyChallengeExpires(t *testing.T) {
 	status, body, _ = env.Post(loginFinish, signIn)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 
-	// The library's own idea of the time, which is the real one, does not matter: the test's
-	// clock is not the real time, and nine minutes of it are fine.
 	signIn = d.get(t, env.beginPasskeyLogin())
 	env.Clock.Advance(9 * time.Minute)
 	if status, body, _ := env.Post(loginFinish, signIn); status != http.StatusOK {
 		t.Errorf("after 9 minutes: %d %s", status, body)
+	}
+}
+
+// The webauthn library can set an expiry too, but by the real clock. Only the token's, which
+// follows Config.Now, may count.
+func TestPasskeyCeremonyHasNoExpiryFromTheLibrary(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.AddPasswordUser("fox", "")
+	env.SignIn("fox")
+	env.beginPasskey()
+	env.beginPasskeyLogin()
+	for _, kind := range []string{"passkey_register", "passkey_login"} {
+		var expires time.Time
+		var raw string
+		err := env.DB.QueryRow(`SELECT data ->> '$.session.expires' FROM auth_tokens WHERE kind = ?`, kind).Scan(&raw)
+		if err == nil {
+			expires, err = time.Parse(time.RFC3339, raw)
+		}
+		if err != nil || !expires.IsZero() {
+			t.Errorf("%s: the library's expiry is %q, %v, want the zero time", kind, raw, err)
+		}
+	}
+}
+
+// Some browsers and password managers report extensions nobody asked for.
+func TestPasskeyWithUnrequestedExtensions(t *testing.T) {
+	env := newTestAuth(t, nil)
+	env.AddPasswordUser("fox", "")
+	env.SignIn("fox")
+	d := newDevice()
+	d.auth.Options.ClientExtensionResults = map[string]any{"credProps": map[string]any{"rk": true}}
+	env.addPasskey(d, "Key")
+	if status, body, _ := env.Browser().passkeyLogin(d); status != http.StatusOK {
+		t.Errorf("sign-in: %d %s", status, body)
 	}
 }
 
@@ -494,6 +526,20 @@ func TestPasswordChangedDuringPasskeyRegistration(t *testing.T) {
 	}
 }
 
+func TestAccountDeletedDuringPasskeyRegistration(t *testing.T) {
+	env := newTestAuth(t, nil)
+	id := env.AddPasswordUser("fox", "")
+	env.SignIn("fox")
+	registration := newDevice().create(t, env.beginPasskey())
+	env.Store.beforeAddPasskey = func() {
+		if err := env.Store.DeleteUser(t.Context(), id); err != nil {
+			t.Error(err)
+		}
+	}
+	status, body, _ := env.Post(registerFinish, registration)
+	wantError(t, status, body, http.StatusUnauthorized, "unauthorized")
+}
+
 func TestPasskeyNames(t *testing.T) {
 	env := newTestAuth(t, nil)
 	env.AddPasswordUser("fox", "")
@@ -569,16 +615,45 @@ func TestPasskeyLoginLimitPerAddress(t *testing.T) {
 	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
 }
 
+// Beginning a sign-in is open to everybody and stores something, so it has a limit. It is apart
+// from the one for guesses: a sign-in page may begin a ceremony each time it is opened.
+func TestBeginPasskeyLoginLimitPerAddress(t *testing.T) {
+	env, _, d, _ := foxWithPasskey(t, nil)
+	visitor := env.Browser()
+	for i := range 60 {
+		if i%10 == 0 { // a sign-in that succeeds does not give it back
+			if status, body, _ := visitor.passkeyLogin(d); status != http.StatusOK {
+				t.Fatalf("sign-in: %d %s", status, body)
+			}
+			continue
+		}
+		visitor.beginPasskeyLogin()
+	}
+	stored := env.QueryInt(`SELECT COUNT(*) FROM auth_tokens`)
+	status, body, hdr := visitor.Post(loginBegin, "")
+	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+	if hdr.Get("Retry-After") == "" || len(hdr.Values("Set-Cookie")) != 0 {
+		t.Errorf("headers: %v", hdr)
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_tokens`); n != stored {
+		t.Errorf("a refused request changed the stored ceremonies from %d to %d", stored, n)
+	}
+	visitor.SignIn("fox") // the password still works
+	env.Clock.Advance(15 * time.Minute)
+	visitor.beginPasskeyLogin()
+}
+
 func TestPasskeyLoginFaultGivesTheAttemptBack(t *testing.T) {
 	env, _, d, _ := foxWithPasskey(t, nil)
 	visitor := env.Browser()
-	env.DB.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	env.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
 	for range 32 {
 		status, body, _ := visitor.passkeyLogin(d)
 		wantError(t, status, body, http.StatusInternalServerError, "internal")
 	}
-	env.DB.Exec(`DROP TRIGGER no_more`)
-	env.DB.Exec(`ALTER TABLE auth_passkeys RENAME TO gone`) // the passkeys cannot be read
+	env.Exec(`DROP TRIGGER no_more`)
+	env.Clock.Advance(15 * time.Minute)                  // beginning has a limit of its own
+	env.Exec(`ALTER TABLE auth_passkeys RENAME TO gone`) // the passkeys cannot be read
 	for range 32 {
 		status, body, _ := visitor.passkeyLogin(d)
 		wantError(t, status, body, http.StatusInternalServerError, "internal")
@@ -621,13 +696,39 @@ func TestPasskeyGoneDuringSignIn(t *testing.T) {
 				if err := remove(env, userID, p.ID); err != nil {
 					t.Error(err)
 				}
-				env.DB.Exec(`DELETE FROM auth_sessions`)
+				env.Exec(`DELETE FROM auth_sessions`)
 			}
 			status, body, _ := visitor.passkeyLogin(d)
 			wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
 			visitor.wantMe(http.StatusUnauthorized)
 			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 0 {
 				t.Errorf("%d sessions", n)
+			}
+		})
+	}
+}
+
+// Once the session exists the person is signed in, whatever happens to the passkey's record. A
+// passkey deleted at that moment is nothing the operator must know about; a fault is.
+func TestPasskeyNotUpdatedAfterSignIn(t *testing.T) {
+	for name, c := range map[string]struct {
+		query  string
+		logged bool
+	}{
+		"deleted": {`DELETE FROM auth_passkeys`, false},
+		"fault":   {`CREATE TRIGGER no_more BEFORE UPDATE ON auth_passkeys BEGIN SELECT RAISE(ABORT, 'full'); END`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs syncBuilder
+			env, _, d, _ := foxWithPasskey(t, func(c *foxauth.Config) { c.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+			env.Store.beforeUpdatePasskey = func() { env.Exec(c.query) }
+			visitor := env.Browser()
+			if status, body, _ := visitor.passkeyLogin(d); status != http.StatusOK {
+				t.Fatalf("sign-in: %d %s", status, body)
+			}
+			visitor.wantMe(http.StatusOK)
+			if logged := logs.String() != ""; logged != c.logged {
+				t.Errorf("logged %q, want a line: %v", logs.String(), c.logged)
 			}
 		})
 	}

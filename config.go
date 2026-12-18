@@ -84,6 +84,9 @@ type Auth struct {
 	byConfirm *limiter
 	// byEmailChange limits requests to change the address per account.
 	byEmailChange *limiter
+	// byPasskeyBegin limits how many passkey sign-ins an address may begin: each stores a ceremony.
+	// It is apart from byAddress, because a sign-in page may begin one each time it is opened.
+	byPasskeyBegin *limiter
 	// byMail and byResetMail limit the letters to one email address; password resets have their own
 	// budget. A request counts even if it sends nothing, because the count must not show whether
 	// the address has an account. So a stranger can use up either budget for an hour, but not
@@ -132,8 +135,9 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byConfirm: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byMail:    newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
 
-		byResetMail:   newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
-		byEmailChange: newLimiter(cfg.Now, maxEmailChanges, attemptWindow),
+		byResetMail:    newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
+		byEmailChange:  newLimiter(cfg.Now, maxEmailChanges, attemptWindow),
+		byPasskeyBegin: newLimiter(cfg.Now, maxPasskeyBegins, attemptWindow),
 	}
 	a.useArgon(currentArgon())
 	a.registerRoutes()
