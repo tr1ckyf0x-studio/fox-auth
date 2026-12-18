@@ -1,6 +1,7 @@
 package foxauth_test
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -124,8 +125,8 @@ func TestSecrets(t *testing.T) {
 		t.Error("secrets repeat")
 	}
 	s := "secret"
-	if h := foxauth.HashSecret(s); h == s || h != foxauth.HashSecret(s) {
-		t.Errorf("hash = %q", h)
+	if h := foxauth.HashSecret(s); string(h) == s || len(h) != 32 || !bytes.Equal(h, foxauth.HashSecret(s)) {
+		t.Errorf("hash = %x", h)
 	}
 	if got := foxauth.FragmentLink("https://example.com", "/reset", "abc"); got != "https://example.com/reset#token=abc" {
 		t.Errorf("link = %q", got)

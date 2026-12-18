@@ -23,39 +23,45 @@ func (s *Store) CreateSession(ctx context.Context, userID string, sess foxauth.S
 
 const sessionColumns = `id, user_agent, created_at, last_seen, expires_at`
 
+// sessionRow is the destination of sessionColumns, as userRow is for users.
+type sessionRow struct {
+	s                            foxauth.Session
+	createdAt, lastSeen, expires int64
+}
+
+func (r *sessionRow) dest() []any {
+	return []any{&r.s.ID, &r.s.UserAgent, &r.createdAt, &r.lastSeen, &r.expires}
+}
+
+func (r *sessionRow) session() foxauth.Session {
+	sess := r.s
+	sess.CreatedAt, sess.LastSeen, sess.ExpiresAt = time.Unix(r.createdAt, 0), time.Unix(r.lastSeen, 0), time.Unix(r.expires, 0)
+	return sess
+}
+
 func scanSession(row scanner) (foxauth.Session, error) {
-	var (
-		sess                         foxauth.Session
-		createdAt, lastSeen, expires int64
-	)
-	if err := row.Scan(&sess.ID, &sess.UserAgent, &createdAt, &lastSeen, &expires); err != nil {
+	var r sessionRow
+	if err := row.Scan(r.dest()...); err != nil {
 		return foxauth.Session{}, err
 	}
-	sess.CreatedAt, sess.LastSeen, sess.ExpiresAt = time.Unix(createdAt, 0), time.Unix(lastSeen, 0), time.Unix(expires, 0)
-	return sess, nil
+	return r.session(), nil
 }
 
 // SessionUser reads the session and its user in one statement, so they always agree.
 func (s *Store) SessionUser(ctx context.Context, tokenHash []byte) (foxauth.Session, foxauth.User, error) {
-	var (
-		sess                         foxauth.Session
-		createdAt, lastSeen, expires int64
-		ur                           userRow
-	)
-	dest := append([]any{&sess.ID, &sess.UserAgent, &createdAt, &lastSeen, &expires}, ur.dest()...)
+	var sr sessionRow
+	var ur userRow
 	err := s.db.QueryRowContext(ctx,
-		`SELECT s.id, s.user_agent, s.created_at, s.last_seen, s.expires_at,
-		        u.id, u.username, u.email, u.display_name, u.email_confirmed, u.password_hash <> '', u.role, u.created_at
+		`SELECT `+prefixed("s.", sessionColumns)+`, `+prefixed("u.", userColumns)+`
 		 FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id
-		 WHERE s.token_hash = ?`, tokenHash).Scan(dest...)
+		 WHERE s.token_hash = ?`, tokenHash).Scan(append(sr.dest(), ur.dest()...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return foxauth.Session{}, foxauth.User{}, foxauth.ErrNotFound
 	}
 	if err != nil {
 		return foxauth.Session{}, foxauth.User{}, fmt.Errorf("foxauth/sqlite: find session: %w", err)
 	}
-	sess.CreatedAt, sess.LastSeen, sess.ExpiresAt = time.Unix(createdAt, 0), time.Unix(lastSeen, 0), time.Unix(expires, 0)
-	return sess, ur.user(), nil
+	return sr.session(), ur.user(), nil
 }
 
 // TouchSession is not an error when the session has meanwhile been deleted.

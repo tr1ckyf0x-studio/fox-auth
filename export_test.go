@@ -1,6 +1,7 @@
 package foxauth
 
 import (
+	"context"
 	"net/http"
 	"net/netip"
 )
@@ -30,3 +31,5 @@ func StartSession(a *Auth, w http.ResponseWriter, r *http.Request, userID string
 }
 
 func (a *Auth) ClientIP(r *http.Request) netip.Addr { return a.clientIP(r) }
+
+func SessionFrom(ctx context.Context) (Session, bool) { return sessionFrom(ctx) }

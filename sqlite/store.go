@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	foxauth "github.com/tr1ckyf0x-studio/fox-auth"
@@ -243,4 +244,13 @@ func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("foxauth/sqlite: count admins: %w", err)
 	}
 	return n, nil
+}
+
+// prefixed puts a table alias before each column of a comma-separated list, for joins.
+func prefixed(alias, columns string) string {
+	parts := strings.Split(columns, ", ")
+	for i := range parts {
+		parts[i] = alias + parts[i]
+	}
+	return strings.Join(parts, ", ")
 }

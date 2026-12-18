@@ -26,9 +26,10 @@ func newSecret() string { return randomString(secretBytes) }
 
 // hashSecret is what the store keeps in place of a secret, so a leaked database
 // cannot be used to sign in. The secrets are random, so a plain SHA-256 is enough.
-func hashSecret(secret string) string {
+// Every secret the library stores goes through here.
+func hashSecret(secret string) []byte {
 	sum := sha256.Sum256([]byte(secret))
-	return b64.EncodeToString(sum[:])
+	return sum[:]
 }
 
 // fragmentLink builds a front-end link that carries a secret in the #fragment, so the

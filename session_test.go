@@ -18,6 +18,7 @@ func TestCookie(t *testing.T) {
 		secure          bool
 	}{
 		{"https://example.com", "__Host-foxauth", true},
+		{"HTTPS://Example.COM", "__Host-foxauth", true},
 		{"http://localhost", "foxauth", false},
 	} {
 		t.Run(tc.publicURL, func(t *testing.T) {
@@ -37,6 +38,48 @@ func TestCookie(t *testing.T) {
 				t.Fatalf("unexpected cookie: %+v", c)
 			}
 		})
+	}
+}
+
+func TestShortSessionsStillSlide(t *testing.T) {
+	t.Run("12 hours, used every hour, alive at hour 30", func(t *testing.T) {
+		env := newTestAuth(t, func(c *foxauth.Config) { c.SessionTTL = 12 * time.Hour })
+		env.Login(env.AddUser("fox", foxauth.RoleUser))
+		for h := 1; h <= 30; h++ {
+			env.Clock.Advance(time.Hour)
+			if status, _ := env.Get("/private"); status != http.StatusOK {
+				t.Fatalf("hour %d: %d", h, status)
+			}
+		}
+	})
+	t.Run("36 hours, used at hour 23 and at hour 37", func(t *testing.T) {
+		env := newTestAuth(t, func(c *foxauth.Config) { c.SessionTTL = 36 * time.Hour })
+		env.Login(env.AddUser("fox", foxauth.RoleUser))
+		for _, h := range []int{23, 14} { // hours 23 and 37
+			env.Clock.Advance(time.Duration(h) * time.Hour)
+			if status, _ := env.Get("/private"); status != http.StatusOK {
+				t.Fatalf("after %v more hours: %d", h, status)
+			}
+		}
+	})
+}
+
+func TestMiddlewarePutsTheSessionIntoTheContext(t *testing.T) {
+	env := newTestAuth(t, nil)
+	var got foxauth.Session
+	var ok bool
+	env.Mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
+		got, ok = foxauth.SessionFrom(r.Context())
+	})
+	id := env.AddUser("fox", foxauth.RoleUser)
+	env.Login(id)
+	env.Get("/session")
+	if !ok || !got.Current || got.ID == "" {
+		t.Fatalf("session = %+v, %v", got, ok)
+	}
+	list, _ := env.Store.Sessions(t.Context(), id)
+	if len(list) != 1 || list[0].ID != got.ID {
+		t.Fatalf("context session %q is not the stored one: %+v", got.ID, list)
 	}
 }
 

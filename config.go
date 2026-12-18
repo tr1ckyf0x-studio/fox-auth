@@ -164,7 +164,9 @@ func cleanPublicURL(raw string) (string, error) {
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return "", fmt.Errorf("foxauth: PublicURL %q must hold only a scheme and a host, no path", raw)
 	}
-	return strings.TrimSuffix(raw, "/"), nil
+	// url.Parse lower-cases the scheme; the host is lower-cased here, so the comparisons that
+	// look at the scheme (secure cookies) and the origin checks see one spelling.
+	return u.Scheme + "://" + strings.ToLower(u.Host), nil
 }
 
 func defaultDuration(d *time.Duration, def time.Duration) {

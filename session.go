@@ -2,7 +2,6 @@ package foxauth
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,11 +17,12 @@ type Session struct {
 }
 
 const (
-	// The cookie deliberately outlives the session (400 days is the longest a browser keeps one):
-	// a front end that renders on its own server drops renewed cookies, so the server, not
-	// the cookie, decides when a session ends.
+	// The cookie deliberately outlives the session: a front end that renders on its own server
+	// drops renewed cookies, so the server, not the cookie, decides when a session ends. The
+	// cookie is set only at sign-in, so 400 days (the longest a browser keeps one) after it
+	// is the upper limit of any session, however long SessionTTL and the sliding make it.
 	cookieMaxAge = 400 * 24 * time.Hour
-	// Using a session writes to the database at most this often.
+	// Using a session writes to the database at most this often (less for a short SessionTTL, see touchInterval).
 	touchEvery = 24 * time.Hour
 	// Expired sessions are deleted at most this often, when someone signs in.
 	sweepEvery = time.Hour
@@ -30,7 +30,21 @@ const (
 	maxUserAgent = 256
 )
 
-type userKey struct{}
+type (
+	userKey    struct{}
+	sessionKey struct{}
+)
+
+// sessionFrom returns the session the request came with, marked Current.
+func sessionFrom(ctx context.Context) (Session, bool) {
+	s, ok := ctx.Value(sessionKey{}).(Session)
+	return s, ok
+}
+
+// touchInterval is how old LastSeen must be before a request extends the session: a day,
+// or half of a short SessionTTL, so that a session used regularly never dies before its
+// first extension.
+func (a *Auth) touchInterval() time.Duration { return min(touchEvery, a.cfg.SessionTTL/2) }
 
 // UserFrom returns the user the request was made by, if Middleware found one.
 func UserFrom(ctx context.Context) (User, bool) {
@@ -49,12 +63,6 @@ func (a *Auth) cookieName() string {
 
 func (a *Auth) secureCookie() bool { return strings.HasPrefix(a.cfg.PublicURL, "https://") }
 
-// tokenHash is what the store keeps in place of a session token.
-func tokenHash(token string) []byte {
-	sum := sha256.Sum256([]byte(token))
-	return sum[:]
-}
-
 // Middleware puts the signed-in user, if there is one, into the request context.
 // A missing, malformed or expired cookie is simply a visitor. It also refuses
 // cross-site requests that change something, so wrap every route with it.
@@ -64,46 +72,51 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "cross_site")
 			return
 		}
-		user, ok, err := a.userFromCookie(r)
+		sess, user, ok, err := a.fromCookie(r)
 		if err != nil {
 			// Neither "signed in" nor "a visitor" is a safe guess when the store is down.
-			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: load session", "error", err)
+			// A client that went away is not the store's fault and not worth a log line.
+			if !errors.Is(err, context.Canceled) {
+				a.cfg.Logger.ErrorContext(r.Context(), "foxauth: load session", "error", err)
+			}
 			writeError(w, http.StatusInternalServerError, "internal")
 			return
 		}
 		if ok {
-			r = r.WithContext(context.WithValue(r.Context(), userKey{}, user))
+			ctx := context.WithValue(r.Context(), userKey{}, user)
+			r = r.WithContext(context.WithValue(ctx, sessionKey{}, sess))
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// userFromCookie loads the user with the session on every request, so a deleted account
+// fromCookie loads the user with the session on every request, so a deleted account
 // or a changed role takes effect at once.
-func (a *Auth) userFromCookie(r *http.Request) (User, bool, error) {
+func (a *Auth) fromCookie(r *http.Request) (Session, User, bool, error) {
 	c, err := r.Cookie(a.cookieName())
 	if err != nil || c.Value == "" {
-		return User{}, false, nil
+		return Session{}, User{}, false, nil
 	}
-	sess, user, err := a.store.SessionUser(r.Context(), tokenHash(c.Value))
+	sess, user, err := a.store.SessionUser(r.Context(), hashSecret(c.Value))
 	if errors.Is(err, ErrNotFound) {
-		return User{}, false, nil
+		return Session{}, User{}, false, nil
 	}
 	if err != nil {
-		return User{}, false, err
+		return Session{}, User{}, false, err
 	}
 
 	now := a.cfg.Now()
 	if !now.Before(sess.ExpiresAt) {
-		return User{}, false, nil
+		return Session{}, User{}, false, nil
 	}
-	if now.Sub(sess.LastSeen) >= touchEvery {
+	if now.Sub(sess.LastSeen) >= a.touchInterval() {
 		// The session is valid either way, so a failed write is only worth a log line.
 		if err := a.store.TouchSession(r.Context(), sess.ID, now, now.Add(a.cfg.SessionTTL)); err != nil {
 			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: touch session", "error", err)
 		}
 	}
-	return user, true, nil
+	sess.Current = true
+	return sess, user, true, nil
 }
 
 // RequireUser answers 401 unless a user is signed in. Use it inside Middleware.
@@ -146,7 +159,7 @@ func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, userID strin
 		LastSeen:  now,
 		ExpiresAt: now.Add(a.cfg.SessionTTL),
 	}
-	if err := a.store.CreateSession(r.Context(), userID, sess, tokenHash(token)); err != nil {
+	if err := a.store.CreateSession(r.Context(), userID, sess, hashSecret(token)); err != nil {
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{
