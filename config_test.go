@@ -48,6 +48,10 @@ func TestNewRejects(t *testing.T) {
 			c.OIDC = &foxauth.OIDCConfig{Issuer: "https:///app", ClientID: "id"}
 		}, "OIDC.Issuer"},
 		{"ClientIPHeader without TrustedProxies", func(c *foxauth.Config) { c.ClientIPHeader = "X-Real-IP" }, "ClientIPHeader"},
+		{"negative SessionTTL", func(c *foxauth.Config) { c.SessionTTL = -time.Hour }, "SessionTTL"},
+		{"negative InviteTTL", func(c *foxauth.Config) { c.InviteTTL = -time.Hour }, "InviteTTL"},
+		{"negative ResetTTL", func(c *foxauth.Config) { c.ResetTTL = -time.Hour }, "ResetTTL"},
+		{"negative ConfirmTTL", func(c *foxauth.Config) { c.ConfirmTTL = -time.Hour }, "ConfirmTTL"},
 		{"Invite link without a slash", func(c *foxauth.Config) { c.Links.Invite = "invite" }, "Links.Invite"},
 		{"Setup link to another site", func(c *foxauth.Config) { c.Links.Setup = "https://example.org/setup" }, "Links.Setup"},
 		{"Reset link without a slash", func(c *foxauth.Config) { c.Links.Reset = "reset" }, "Links.Reset"},

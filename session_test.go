@@ -1,8 +1,11 @@
 package foxauth_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +249,130 @@ func TestMiddlewareRefusesCrossSitePost(t *testing.T) {
 	}
 	if status, _ := send("POST", "/post", "same-origin"); status != http.StatusOK {
 		t.Errorf("same-origin POST: %d", status)
+	}
+}
+
+// Whoever shortens SessionTTL, perhaps after an incident, means the sessions that are already open too.
+func TestShorterSessionTTLReachesOpenSessions(t *testing.T) {
+	for unused, want := range map[time.Duration]int{59 * time.Minute: http.StatusOK, time.Hour: http.StatusUnauthorized} {
+		env := newTestAuth(t, nil)
+		env.Login(env.AddUser("fox", foxauth.RoleUser))
+		shorter, err := foxauth.New(t.Context(), foxauth.Config{
+			PublicURL: "http://localhost", SessionTTL: time.Hour, Now: env.Clock.Now,
+		}, env.Store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.Clock.Advance(unused)
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		for _, c := range env.Client.Jar.Cookies(mustURL(t, env.Server.URL)) {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		shorter.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("unused for %v: %d, want %d", unused, rec.Code, want)
+		}
+	}
+}
+
+// What the list shows must be what Middleware would accept, and until when.
+func TestSessionListFollowsAShorterTTL(t *testing.T) {
+	env := newTestAuth(t, func(c *foxauth.Config) { c.SessionTTL = time.Hour })
+	id := env.AddPasswordUser("fox", "")
+	now := env.Clock.Now()
+	for i, lastSeen := range []time.Time{now, now.Add(-2 * time.Hour)} { // as a longer SessionTTL left them
+		err := env.Store.CreateSession(t.Context(), id, foxauth.Session{
+			ID: strconv.Itoa(i), CreatedAt: lastSeen, LastSeen: lastSeen, ExpiresAt: lastSeen.Add(90 * day),
+		}, []byte{byte(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.SignIn("fox")
+	_, body := env.Get("/api/auth/sessions")
+	var list []struct {
+		ID        string
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil || len(list) != 2 {
+		t.Fatalf("list = %s, %v, want the new session and session 0", body, err)
+	}
+	for _, s := range list {
+		if !s.ExpiresAt.Equal(now.Add(time.Hour)) {
+			t.Errorf("session %s ends at %v", s.ID, s.ExpiresAt)
+		}
+	}
+}
+
+// One process may serve two sites. Being somebody on one of them means nothing on the other.
+func TestTwoAuthsDoNotShareUsers(t *testing.T) {
+	one, two := newTestAuth(t, nil), newTestAuth(t, nil)
+	whoami := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, ok := foxauth.UserFrom(r.Context())
+		_, session := foxauth.SessionFrom(r.Context())
+		fmt.Fprintf(w, "%s %v %v", u.Username, ok, session)
+	})
+	one.Mux.Handle("/two/", two.Auth.Middleware(whoami))
+	one.Mux.Handle("/two/admin", two.Auth.Middleware(two.Auth.RequireAdmin(whoami)))
+	one.Mux.Handle("/two/unchecked", two.Auth.RequireAdmin(whoami)) // without its own Middleware
+	one.Mux.Handle("/two/one", two.Auth.Middleware(one.Auth.Middleware(one.Auth.RequireAdmin(whoami))))
+
+	get := func(path string, cookies ...*http.Cookie) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, one.Server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		return one.Browser().Do(req)
+	}
+	signIn := func(env *testEnv, username string) *http.Cookie {
+		t.Helper()
+		b, _ := env.adminBrowser(username)
+		return b.Client.Jar.Cookies(mustURL(t, env.Server.URL))[0]
+	}
+	boss, chief := signIn(one, "boss"), signIn(two, "chief")
+
+	for _, c := range []struct {
+		path   string
+		cookie *http.Cookie
+		status int
+		body   string
+	}{
+		{"/whoami", boss, http.StatusOK, "boss"},
+		{"/two/", boss, http.StatusOK, " false false"},
+		{"/two/admin", boss, http.StatusUnauthorized, ""},
+		{"/two/unchecked", boss, http.StatusUnauthorized, ""},
+		{"/two/one", boss, http.StatusOK, "boss true true"},
+		{"/two/", chief, http.StatusOK, "chief true true"},
+		{"/two/admin", chief, http.StatusOK, "chief true true"},
+		{"/two/one", chief, http.StatusUnauthorized, ""},
+	} {
+		status, body := get(c.path, c.cookie)
+		if status != c.status || status == http.StatusOK && body != c.body {
+			t.Errorf("%s as %.6s: %d %q, want %d %q", c.path, c.cookie.Value, status, body, c.status, c.body)
+		}
+	}
+}
+
+// Behind a front-end server the Host is not the public one, and older browsers send only Origin.
+func TestMiddlewareTrustsThePublicOrigin(t *testing.T) {
+	env := newTestAuth(t, nil) // PublicURL is http://localhost, the requests go to 127.0.0.1 and a port
+	for origin, want := range map[string]int{
+		"http://localhost":        http.StatusOK,
+		"https://localhost":       http.StatusForbidden,
+		"https://www.example.org": http.StatusForbidden,
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, env.Server.URL+"/post", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		if status, body := env.Do(req); status != want {
+			t.Errorf("%s: %d %s, want %d", origin, status, body, want)
+		}
 	}
 }

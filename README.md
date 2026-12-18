@@ -85,6 +85,8 @@ func main() {
   requests that change something.
 - `RequireUser` answers 401 to visitors; `RequireAdmin` also answers 403 to people who are not admins.
 - `UserFrom(r.Context())` is the person who sent the request.
+- A process that serves several sites has an `Auth` for each. They do not accept each other's people, so each
+  site's routes need the `Middleware` of its own.
 - `Wait` blocks until the letters under way are sent. Call it after `http.Server.Shutdown`.
 - `SetupLink`, `CreateInvite` and `ResetLink` make links from Go code; invites and reset links can be
   made through the API too.
@@ -117,10 +119,10 @@ Only `PublicURL` is required. `New` returns an error for what is in the last col
 | `SiteName` | The name in letters and in the browser's passkey dialog | the host of `PublicURL` | |
 | `Identifier` | What people sign in with: `ByUsername` or `ByEmail` | `ByUsername` | Any other value |
 | `Registration` | Who may register: `Open`, `InviteOnly` or `Closed` | `Closed` | Any other value; `Open` with `ByEmail` and no `Mailer` |
-| `SessionTTL` | How long a session lives without being used | 90 days | |
-| `InviteTTL` | How long an invite or a setup link works | 7 days | |
-| `ResetTTL` | How long a link for a new password works | 24 hours | |
-| `ConfirmTTL` | How long a link that confirms an address works | 24 hours | |
+| `SessionTTL` | How long a session lives without being used | 90 days | Negative |
+| `InviteTTL` | How long an invite or a setup link works | 7 days | Negative |
+| `ResetTTL` | How long a link for a new password works | 24 hours | Negative |
+| `ConfirmTTL` | How long a link that confirms an address works | 24 hours | Negative |
 | `TrustedProxies` | The proxies in front of the service, see [Behind a proxy](#behind-a-proxy) | none: no header is believed | |
 | `ClientIPHeader` | A header with the visitor's address, such as `CF-Connecting-IP` | none | Set without `TrustedProxies` |
 | `OIDC` | An external provider | nil: off | see [OIDCConfig](#oidcconfig) |
@@ -283,6 +285,7 @@ leave people without a way to sign in. Nothing is deleted: setting it back bring
 | `RequiredGroup` or `AdminGroup` added | It applies to each person at their next sign-in through the provider. With `AdminGroup` admins who are not in the group lose the role then. |
 | `Registration` | Nothing. Invites that are out are refused while the mode is `Closed`. |
 | `Mailer` added | Addresses from before stay unconfirmed. They still work as a login, but get no letter for a new password until they are confirmed with `POST /email`. |
+| A shorter `SessionTTL` | Sessions that have not been used for that long end at once. Use is recorded about once a day, so a very short one may end a session that was used today. The other times apply to new links only. |
 | `PublicURL` with another host | Everybody is signed out and every passkey is useless. Links already sent lead to the old address. |
 
 Choose `Identifier` **once**, before the first account.
@@ -386,7 +389,7 @@ These exist only with `Config.OIDC`.
 | Route | Input | Answer |
 |---|---|---|
 | `GET /oidc/start` | `?return=/page`, optional | A redirect to the provider, so it can be a plain link. A failure is a redirect to `Links.Login`. Only for following a link: an image, a script or `fetch` gets 400 `bad_request`. |
-| `POST /oidc/start` | Body: `token` of an invite or a setup link, `return`; both optional | 200 `{"url": "..."}`: send the browser there. Errors: 429; 503 `provider_unavailable` |
+| `POST /oidc/start` | Body: `token` of an invite or a setup link, `return`; both optional | 200 `{"url": "..."}`: send the browser there. Errors: 429; 500 `internal`; 503 `provider_unavailable` |
 | `GET /oidc/callback` | From the provider | A redirect to `return`, or to `Links.Login` after a failure |
 
 `return` must be a path on your site. Anything else is replaced by `Links.AfterLogin`. A failure adds
@@ -440,7 +443,10 @@ change would leave the service without an admin.
 
 **The same origin.** Serve the front end and `/api/auth/` from `PublicURL`. The session is an `HttpOnly`,
 `SameSite=Lax` cookie that scripts cannot read: `__Host-foxauth`, or `foxauth` on `http://localhost`.
-Two more appear for the minutes of a ceremony, `…-passkey` and `…-oidc`.
+Three more appear for the minutes of a ceremony: `…-passkey-login`, `…-passkey-register` and `…-oidc`.
+
+**The link to the provider.** Lead to `/api/auth/oidc/start` with a plain `<a>` and not with the link component of a
+framework: those fetch pages ahead of the click, and a prefetch would begin a ceremony if it were not refused.
 
 ### What GET /config is for
 
@@ -493,8 +499,9 @@ no renewed cookie to pass back.
 That holds for reading. The routes for signing in, registering, signing out, passkeys and `/oidc/` do
 set cookies. Let the browser call them itself, or pass `Set-Cookie` back.
 
-Such a server is also a proxy: it must send the visitor's address in `X-Forwarded-For` and be one of the
-`TrustedProxies`, or all visitors share one set of [limits](#limits).
+Such a server is also a [proxy](#behind-a-proxy): it must pass on `X-Forwarded-For`, adding the address the
+request came from, and the header named in `ClientIPHeader`, if there is one. Its own address belongs in `TrustedProxies`.
+Otherwise all visitors share one set of [limits](#limits).
 
 ## Security notes
 
@@ -581,6 +588,11 @@ so a whole home or office network does not belong there.
   into an account by calling themselves the same.
 - Deleting a person or changing their role takes effect with their next request.
 - The last admin cannot be deleted or demoted through the API. The provider can do it, see below.
+- **After removing an admin** think of the links for a new password they may have made: each opens the account of
+  another person, and works for `ResetTTL`. The library keeps no list of who made them. A newer link for the same
+  person replaces the older one. Invites for admins that they made are dead already; look through the others.
+- The admin routes ask for no password. Whoever gets hold of an **open admin session** can do what the admin can,
+  for example make a link for a new password of any account, the admin's own included.
 - Secrets in links and cookies are stored only as SHA-256. They are never logged, except the setup link
   if your service logs it.
 
@@ -652,6 +664,9 @@ one for them, such as `groups`.
   touches `PRAGMA user_version`**, so your own migrations may go on counting there.
 - Missing migrations run in one transaction: after a failure the database is as it was. A database from a
   newer version of the library is refused.
+- Several processes may start at once on a database that exists: one upgrades it and the others wait, as long
+  as `busy_timeout` allows. Let one process create a new file, though: while the first connection switches it to
+  WAL, SQLite may refuse the second with "database is locked". A database that is up to date is only read.
 - It imports no driver. It is tested with `modernc.org/sqlite`.
 - Open the database with a `busy_timeout`, or writes at the same moment fail. Foreign keys are not needed for
   the library's own tables, but see the next point.
@@ -682,6 +697,7 @@ Make one before updating the library: after its migrations an older version refu
 - Signing in by a link in a letter
 - Ready-made screens
 - Linking an account of the provider to an account that exists here
+- Changing a username or a display name
 
 ## License
 

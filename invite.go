@@ -287,8 +287,7 @@ func (a *Auth) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		a.fail(w, r, "revoke invite", err)
 	default:
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusNoContent)
+		noContent(w)
 	}
 }
 

@@ -243,8 +243,17 @@ type countingStore struct {
 	foxauth.Store
 	touches, expiredSweeps atomic.Int32
 	failSessionUser        atomic.Bool
+	afterPasswordHash      func() // if set, runs when PasswordHash has been read
 	// If set, these run just before the call they name, for what may happen in between.
 	beforeRegister, beforePasskeySession, beforeIdentitySession, beforeAddPasskey, beforeUpdatePasskey func()
+}
+
+func (s *countingStore) PasswordHash(ctx context.Context, userID string) (string, error) {
+	hash, err := s.Store.PasswordHash(ctx, userID)
+	if s.afterPasswordHash != nil {
+		s.afterPasswordHash()
+	}
+	return hash, err
 }
 
 func (s *countingStore) AddPasskey(ctx context.Context, userID, passwordHash string, p foxauth.StoredPasskey) error {

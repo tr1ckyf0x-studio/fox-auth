@@ -1,6 +1,7 @@
 package foxauth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -50,9 +51,15 @@ const (
 // slot checks a foreign hash at the allowed maximum, and 4 × 64 MiB for our own.
 var hashSlots = make(chan struct{}, 4)
 
-func acquireHashSlot() (release func()) {
-	hashSlots <- struct{}{}
-	return func() { <-hashSlots }
+// acquireHashSlot waits for a slot, but not longer than ctx: a visitor who has left must not keep a
+// place in the queue.
+func acquireHashSlot(ctx context.Context) (release func(), err error) {
+	select {
+	case hashSlots <- struct{}{}:
+		return func() { <-hashSlots }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("foxauth: wait to hash a password: %w", ctx.Err())
+	}
 }
 
 // checkPolicy applies the password rules to the password as typed.
@@ -80,29 +87,42 @@ func currentArgon() argonParams { return argonParams{argonMemory, argonTime, arg
 
 // hash returns the PHC string of an Argon2id hash. The password is
 // NFC-normalised first, so the same text typed on another device matches.
-func (p argonParams) hash(password string) (string, error) {
+func (p argonParams) hash(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("foxauth: read random salt: %w", err)
 	}
-	defer acquireHashSlot()()
+	release, err := acquireHashSlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	key := argon2.IDKey([]byte(norm.NFC.String(password)), salt, p.time, p.memory, p.threads, keyLen)
+	return p.encode(salt, key), nil
+}
+
+// encode writes a hash as a PHC string.
+func (p argonParams) encode(salt, key []byte) string {
 	enc := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, p.memory, p.time, p.threads, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
+		argon2.Version, p.memory, p.time, p.threads, enc.EncodeToString(salt), enc.EncodeToString(key))
 }
 
 // verify checks the password against a PHC string, whoever made it.
 // outdated is true when the hash uses weaker or different parameters than
 // p, so the caller can rehash after a successful sign-in.
-// The error is non-nil only for a hash that cannot be read; it never contains
-// the hash or the password.
-func (p argonParams) verify(hash, password string) (ok, outdated bool, err error) {
+// The error is errBadHash for a hash that cannot be read, or the context's if that ended
+// before the password was checked. It never contains the hash or the password.
+func (p argonParams) verify(ctx context.Context, hash, password string) (ok, outdated bool, err error) {
 	params, salt, want, err := parseHash(hash)
 	if err != nil {
 		return false, false, err
 	}
-	defer acquireHashSlot()()
+	release, err := acquireHashSlot(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer release()
 	got := argon2.IDKey([]byte(norm.NFC.String(password)), salt, params.time, params.memory, params.threads, uint32(len(want)))
 	if subtle.ConstantTimeCompare(got, want) != 1 {
 		return false, false, nil

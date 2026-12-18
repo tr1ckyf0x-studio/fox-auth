@@ -29,17 +29,33 @@ const (
 	maxUserAgent = 256
 )
 
-type (
-	userKey    struct{}
-	sessionKey struct{}
-	// checkedKey marks a request Middleware has already looked at, signed in or not.
-	checkedKey struct{}
-)
+// checked is what Middleware has found out about a request. There is one in a context, of the innermost
+// Middleware, and it counts only for the Auth that made it: a process may serve several sites, and a
+// user of one is nobody on another.
+type checked struct {
+	by       *Auth
+	signedIn bool // the rest is empty if not
+	user     User
+	session  Session
+}
+
+type checkedKey struct{}
+
+func checkedFrom(ctx context.Context) checked {
+	c, _ := ctx.Value(checkedKey{}).(checked)
+	return c
+}
 
 // sessionFrom returns the session the request came with, marked Current.
 func sessionFrom(ctx context.Context) (Session, bool) {
-	s, ok := ctx.Value(sessionKey{}).(Session)
-	return s, ok
+	c := checkedFrom(ctx)
+	return c.session, c.signedIn
+}
+
+// userFrom is UserFrom for the gates, which must not take another Auth's word.
+func (a *Auth) userFrom(ctx context.Context) (User, bool) {
+	c := checkedFrom(ctx)
+	return c.user, c.signedIn && c.by == a
 }
 
 // touchInterval is how old LastSeen must be before a request extends the session: a day,
@@ -47,10 +63,11 @@ func sessionFrom(ctx context.Context) (Session, bool) {
 // first extension.
 func (a *Auth) touchInterval() time.Duration { return min(touchEvery, a.cfg.SessionTTL/2) }
 
-// UserFrom returns the user the request was made by, if Middleware found one.
+// UserFrom returns the user the request was made by, if Middleware found one. If a request has been
+// through the Middleware of several Auths, the last one's word counts.
 func UserFrom(ctx context.Context) (User, bool) {
-	u, ok := ctx.Value(userKey{}).(User)
-	return u, ok
+	c := checkedFrom(ctx)
+	return c.user, c.signedIn
 }
 
 // cookieName: the __Host- prefix makes browsers refuse a cookie that was set from
@@ -84,7 +101,7 @@ func (a *Auth) setCookie(w http.ResponseWriter, name, value string, maxAge int) 
 // a service may wrap everything and still mount the handler.
 func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Context().Value(checkedKey{}) != nil {
+		if checkedFrom(r.Context()).by == a {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -102,13 +119,18 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, "internal")
 			return
 		}
-		ctx := context.WithValue(r.Context(), checkedKey{}, true)
-		if ok {
-			ctx = context.WithValue(ctx, userKey{}, user)
-			ctx = context.WithValue(ctx, sessionKey{}, sess)
-		}
+		ctx := context.WithValue(r.Context(), checkedKey{}, checked{by: a, signedIn: ok, user: user, session: sess})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// sessionEnd is when s ends if it is not used again. That is ExpiresAt, or earlier if SessionTTL has been made
+// shorter since: it applies to the sessions that are open already.
+func (a *Auth) sessionEnd(s Session) time.Time {
+	if end := s.LastSeen.Add(a.cfg.SessionTTL); end.Before(s.ExpiresAt) {
+		return end
+	}
+	return s.ExpiresAt
 }
 
 // fromCookie loads the user with the session on every request, so a deleted account
@@ -127,7 +149,7 @@ func (a *Auth) fromCookie(r *http.Request) (Session, User, bool, error) {
 	}
 
 	now := a.cfg.Now()
-	if !now.Before(sess.ExpiresAt) {
+	if !now.Before(a.sessionEnd(sess)) {
 		return Session{}, User{}, false, nil
 	}
 	if now.Sub(sess.LastSeen) >= a.touchInterval() {
@@ -140,10 +162,10 @@ func (a *Auth) fromCookie(r *http.Request) (Session, User, bool, error) {
 	return sess, user, true, nil
 }
 
-// RequireUser answers 401 unless a user is signed in. Use it inside Middleware.
+// RequireUser answers 401 unless a user is signed in. Use it inside the Middleware of the same Auth.
 func (a *Auth) RequireUser(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := UserFrom(r.Context()); !ok {
+		if _, ok := a.userFrom(r.Context()); !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -154,7 +176,7 @@ func (a *Auth) RequireUser(next http.Handler) http.Handler {
 // RequireAdmin answers 401 to visitors and 403 to users who are not admins.
 func (a *Auth) RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, ok := UserFrom(r.Context())
+		u, ok := a.userFrom(r.Context())
 		switch {
 		case !ok:
 			writeError(w, http.StatusUnauthorized, "unauthorized")

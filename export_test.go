@@ -28,8 +28,8 @@ var (
 	NormalizeUsername = normalizeUsername
 	NormalizeEmail    = normalizeEmail
 	CheckPolicy       = checkPolicy
-	HashPassword      = currentArgon().hash
-	VerifyPassword    = currentArgon().verify
+	HashPassword      = currentArgon().hashNow
+	VerifyPassword    = currentArgon().verifyNow
 )
 
 func StartSession(a *Auth, w http.ResponseWriter, r *http.Request, userID string) error {
@@ -41,7 +41,9 @@ func (a *Auth) ClientIP(r *http.Request) netip.Addr { return a.clientIP(r) }
 func SessionFrom(ctx context.Context) (Session, bool) { return sessionFrom(ctx) }
 
 // SetVerify replaces the password check, to count how often it runs.
-func (a *Auth) SetVerify(f func(hash, password string) (ok, outdated bool, err error)) { a.verify = f }
+func (a *Auth) SetVerify(f func(hash, password string) (ok, outdated bool, err error)) {
+	a.verify = func(_ context.Context, hash, password string) (bool, bool, error) { return f(hash, password) }
+}
 
 type Limiter = limiter
 
@@ -68,21 +70,43 @@ func (a *Auth) Fail(w http.ResponseWriter, r *http.Request, what string, err err
 }
 
 // SetHash replaces the password hashing, to count how often it runs.
-func (a *Auth) SetHash(f func(password string) (string, error)) { a.hash = f }
-
-func (a *Auth) Hash(password string) (string, error) { return a.hash(password) }
-func (a *Auth) Verify(hash, password string) (ok, outdated bool, err error) {
-	return a.verify(hash, password)
+func (a *Auth) SetHash(f func(password string) (string, error)) {
+	a.hash = func(_ context.Context, password string) (string, error) { return f(password) }
 }
-func (a *Auth) DummyHash() string { return a.dummyHash() }
+
+func (a *Auth) Hash(password string) (string, error) { return a.hash(context.Background(), password) }
+func (a *Auth) Verify(hash, password string) (ok, outdated bool, err error) {
+	return a.verify(context.Background(), hash, password)
+}
+func (a *Auth) DummyHash() string { return a.dummyHash }
+
+// hashNow and verifyNow are for tests that have no request whose end could matter.
+func (p argonParams) hashNow(password string) (string, error) {
+	return p.hash(context.Background(), password)
+}
+func (p argonParams) verifyNow(hash, password string) (ok, outdated bool, err error) {
+	return p.verify(context.Background(), hash, password)
+}
 
 // cheapArgon makes hashing take microseconds. Only tests can ask for it.
 var cheapArgon = argonParams{memory: 64, time: 1, threads: 1}
 
 var (
-	CheapHash   = cheapArgon.hash
-	CheapVerify = cheapArgon.verify
+	CheapHash   = cheapArgon.hashNow
+	CheapVerify = cheapArgon.verifyNow
 )
+
+// HoldHashSlots makes every password hash wait until release is called.
+func HoldHashSlots() (release func()) {
+	for range cap(hashSlots) {
+		hashSlots <- struct{}{}
+	}
+	return func() {
+		for range cap(hashSlots) {
+			<-hashSlots
+		}
+	}
+}
 
 // UseCheapHashes is what newTestAuth does; UseRealHashes takes it back for tests of the
 // hashing itself.

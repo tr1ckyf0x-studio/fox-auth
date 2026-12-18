@@ -56,6 +56,8 @@ type SignInWays struct {
 // With a Mailer no such address is stored, so it can only date from a time without one.
 // An address another account has confirmed is ErrEmailTaken.
 type Store interface {
+	// CreateUser stores u as it is: its names must be normalised already. CreateUser and Register refuse an
+	// empty id, and they, SetRole and SyncRole refuse a role that is not one of the two.
 	CreateUser(ctx context.Context, u NewUser) (User, error)
 	UserByID(ctx context.Context, id string) (User, error)
 	UserByUsername(ctx context.Context, username string) (User, error)

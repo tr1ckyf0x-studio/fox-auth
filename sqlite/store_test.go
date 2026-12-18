@@ -273,3 +273,47 @@ func TestReplacePasswordHash(t *testing.T) {
 		t.Errorf("PasswordHash = %q", h)
 	}
 }
+
+// Whatever is not exactly "user" or "admin" would be an account nobody can manage.
+func TestUnknownRolesAndEmptyIDsAreRefused(t *testing.T) {
+	db := openDB(t)
+	s, err := sqlite.New(t.Context(), db, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	addAdmin(t, s, "a1", "boss")
+	if _, err := s.CreateUser(ctx, newUser("u1", "fox", "")); err != nil {
+		t.Fatal(err)
+	}
+	create := func(n foxauth.NewUser) error { _, err := s.CreateUser(ctx, n); return err }
+	register := func(n foxauth.NewUser) error {
+		_, err := s.Register(ctx, n, nil, foxauth.SignInWays{})
+		return err
+	}
+	for _, role := range []foxauth.Role{"", "Admin", "root"} {
+		n := newUser("u2", "cat", "")
+		n.Role = role
+		for name, err := range map[string]error{
+			"CreateUser": create(n), "Register": register(n),
+			"SetRole": s.SetRole(ctx, "u1", role), "SyncRole": s.SyncRole(ctx, "u1", role),
+		} {
+			if err == nil {
+				t.Errorf("%s took the role %q", name, role)
+			}
+		}
+	}
+	for name, err := range map[string]error{
+		"CreateUser": create(newUser("", "cat", "")), "Register": register(newUser("", "dog", "")),
+	} {
+		if err == nil {
+			t.Errorf("%s took an empty id", name)
+		}
+	}
+	if n := queryInt(t, db, `SELECT COUNT(*) FROM auth_users`); n != 2 {
+		t.Errorf("%d users, want 2", n)
+	}
+	if u, err := s.UserByID(ctx, "u1"); err != nil || u.Role != foxauth.RoleUser {
+		t.Errorf("user = %+v, %v", u, err)
+	}
+}

@@ -62,7 +62,7 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	// Only now the slow hash: a request that was going to fail anyway must not cost 64 MiB and
 	// a hash slot. It is outside the transaction, which would hold the write lock meanwhile.
-	hash, err := a.hash(req.Password)
+	hash, err := a.hash(r.Context(), req.Password)
 	if err != nil {
 		fail("hash password", err)
 		return

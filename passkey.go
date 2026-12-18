@@ -158,7 +158,7 @@ func (a *Auth) handleBeginPasskey(w http.ResponseWriter, r *http.Request) {
 	options, session, err := a.webauthn.BeginRegistration(owner,
 		webauthn.WithExclusions(webauthn.Credentials(owner.credentials).CredentialDescriptors()))
 	if err == nil {
-		err = a.saveCeremony(w, r, a.passkeyCookieName(), tokenPasskeyRegister, user.ID, passkeyCeremony{Session: *session, PasswordHash: hash})
+		err = a.saveCeremony(w, r, a.passkeyRegisterCookieName(), tokenPasskeyRegister, user.ID, passkeyCeremony{Session: *session, PasswordHash: hash})
 	}
 	if err != nil {
 		a.fail(w, r, "begin passkey registration", err)
@@ -170,7 +170,7 @@ func (a *Auth) handleBeginPasskey(w http.ResponseWriter, r *http.Request) {
 func (a *Auth) handleFinishPasskey(w http.ResponseWriter, r *http.Request) {
 	user, _ := UserFrom(r.Context())
 	var c passkeyCeremony
-	userID, err := a.takeCeremony(w, r, a.passkeyCookieName(), tokenPasskeyRegister, &c)
+	userID, err := a.takeCeremony(w, r, a.passkeyRegisterCookieName(), tokenPasskeyRegister, &c)
 	if err != nil && !errors.Is(err, ErrUsed) {
 		a.fail(w, r, "take passkey ceremony", err)
 		return
@@ -247,7 +247,7 @@ func (a *Auth) handleBeginPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	a.sweepExpired(r.Context(), a.cfg.Now())
 	options, session, err := a.webauthn.BeginDiscoverableLogin()
 	if err == nil {
-		err = a.saveCeremony(w, r, a.passkeyCookieName(), tokenPasskeyLogin, "", passkeyCeremony{Session: *session})
+		err = a.saveCeremony(w, r, a.passkeyLoginCookieName(), tokenPasskeyLogin, "", passkeyCeremony{Session: *session})
 	}
 	if err != nil {
 		a.fail(w, r, "begin passkey sign-in", err)
@@ -269,7 +269,7 @@ func (a *Auth) handleFinishPasskeyLogin(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var c passkeyCeremony
-	_, err := a.takeCeremony(w, r, a.passkeyCookieName(), tokenPasskeyLogin, &c)
+	_, err := a.takeCeremony(w, r, a.passkeyLoginCookieName(), tokenPasskeyLogin, &c)
 	switch {
 	case errors.Is(err, ErrUsed):
 		writeError(w, http.StatusBadRequest, "ceremony_expired")

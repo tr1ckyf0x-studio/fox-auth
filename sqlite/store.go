@@ -40,36 +40,73 @@ func New(ctx context.Context, db *sql.DB, opts Options) (*Store, error) {
 }
 
 // migrate runs every missing migration in one transaction, so a failure leaves the
-// database as it was.
+// database as it was. A database that is up to date is only read.
 func migrate(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+	current, err := schemaVersion(ctx, db)
 	if err != nil {
-		return fmt.Errorf("foxauth/sqlite: begin migration: %w", err)
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS auth_schema (version INTEGER NOT NULL)`); err != nil {
-		return fmt.Errorf("foxauth/sqlite: create auth_schema: %w", err)
-	}
-	var current int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM auth_schema`).Scan(&current); err != nil {
-		return fmt.Errorf("foxauth/sqlite: read schema version: %w", err)
+		return err
 	}
 	if current > len(migrations) {
 		return fmt.Errorf("foxauth/sqlite: database is at schema version %d, this library knows %d", current, len(migrations))
 	}
+	if current == len(migrations) {
+		return nil
+	}
+
+	// Another process may be upgrading the same file now. IMMEDIATE takes the write lock before anything is
+	// read, so this one waits for it (see busy_timeout) and then finds the work done. A transaction that has
+	// read something fails with "database is locked" instead. database/sql cannot ask for it, hence the Conn.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: begin migration: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("foxauth/sqlite: begin migration: %w", err)
+	}
+	if err := runMigrations(ctx, conn); err != nil {
+		// Also when ctx has ended, or the connection would go back to the pool with the lock.
+		conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		return err
+	}
+	return nil
+}
+
+// runMigrations works inside the transaction that migrate has begun, and commits it.
+func runMigrations(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS auth_schema (version INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("foxauth/sqlite: create auth_schema: %w", err)
+	}
+	current, err := schemaVersion(ctx, conn)
+	if err != nil {
+		return err
+	}
 	for i := current; i < len(migrations); i++ {
-		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+		if _, err := conn.ExecContext(ctx, migrations[i]); err != nil {
 			return fmt.Errorf("foxauth/sqlite: migration %d: %w", i+1, err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_schema (version) VALUES (?)`, i+1); err != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO auth_schema (version) VALUES (?)`, i+1); err != nil {
 			return fmt.Errorf("foxauth/sqlite: record migration %d: %w", i+1, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return fmt.Errorf("foxauth/sqlite: commit migration: %w", err)
 	}
 	return nil
+}
+
+// schemaVersion is the number of the last migration that ran, 0 for a database without our tables.
+func schemaVersion(ctx context.Context, q queryer) (int, error) {
+	var exists bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_schema')`).Scan(&exists)
+	var version int
+	if err == nil && exists {
+		err = q.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM auth_schema`).Scan(&version)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("foxauth/sqlite: read schema version: %w", err)
+	}
+	return version, nil
 }
 
 const userColumns = `id, username, email, display_name, email_confirmed, password_hash <> '', role, created_at`
@@ -115,13 +152,17 @@ func (s *Store) userWhere(ctx context.Context, where string, args ...any) (foxau
 	return u, err
 }
 
-// queryer is what *sql.DB and *sql.Tx share, so one piece of code serves both.
+// queryer is what *sql.DB, *sql.Conn and *sql.Tx share, so one piece of code serves all.
 type queryer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// CreateUser inserts first and only then asks why it failed: this package knows no
+// CreateUser stores a user as given. It is for tools that move accounts here: the username and the
+// address must already be normalised (lower case, no spaces around them), or nobody can sign in with
+// them, and Options.OnRegister does not run. Register is for everybody else.
+//
+// It inserts first and only then asks why it failed: this package knows no
 // driver, so it cannot read the driver's error, but a failed insert followed by
 // finding the username or email in the table means that value was taken. That holds
 // whatever transaction mode the service's DSN uses.
@@ -144,6 +185,12 @@ func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User
 // insertUser needs a transaction: an address it took from another account must go back there if
 // the insert fails.
 func insertUser(ctx context.Context, q *sql.Tx, n foxauth.NewUser) (foxauth.User, error) {
+	if n.ID == "" {
+		return foxauth.User{}, errors.New("foxauth/sqlite: insert user: the id is empty")
+	}
+	if err := checkRole(n.Role); err != nil {
+		return foxauth.User{}, err
+	}
 	if (n.Issuer == "") != (n.Subject == "") {
 		return foxauth.User{}, errors.New("foxauth/sqlite: insert user: Issuer and Subject must be given together")
 	}
@@ -354,8 +401,20 @@ func whyNotChanged(ctx context.Context, q queryer, id string) error {
 	return foxauth.ErrNotFound
 }
 
+// checkRole refuses what is neither of the two roles. Everything compares with exactly these, so "Admin"
+// would be stored without a word and be no admin.
+func checkRole(role foxauth.Role) error {
+	if role != foxauth.RoleUser && role != foxauth.RoleAdmin {
+		return fmt.Errorf("foxauth/sqlite: unknown role %q", role)
+	}
+	return nil
+}
+
 // SetRole refuses to demote the last admin, see lastAdminGuard.
 func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) error {
+	if err := checkRole(role); err != nil {
+		return err
+	}
 	// Only a change away from admin can empty the admin list.
 	guard := ``
 	if role != foxauth.RoleAdmin {
@@ -373,6 +432,9 @@ func (s *Store) SetRole(ctx context.Context, userID string, role foxauth.Role) e
 
 // SyncRole is SetRole without the guard, for roles an identity provider decides.
 func (s *Store) SyncRole(ctx context.Context, userID string, role foxauth.Role) error {
+	if err := checkRole(role); err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(role), userID)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: sync role: %w", err)

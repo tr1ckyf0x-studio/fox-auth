@@ -1,6 +1,7 @@
 package foxauth_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -560,5 +561,51 @@ func TestFailAnswers500AndLogs(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "do a thing") || !strings.Contains(logs.String(), "unexpected EOF") {
 		t.Errorf("log: %q", logs.String())
+	}
+}
+
+// A visitor who leaves while waiting for a hash must not keep a place in the queue, and has not guessed
+// anything: no password was checked.
+func TestLeavingTheQueueForAHash(t *testing.T) {
+	var logs syncBuilder
+	env := newTestAuth(t, func(c *foxauth.Config) { c.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	env.AddPasswordUser("fox", "")
+	env.SignIn("fox")
+	cookie := env.Client.Jar.Cookies(mustURL(t, env.Server.URL))[0]
+
+	for _, c := range []struct{ path, body string }{
+		{"/api/auth/login", `{"login": "fox", "password": "wrong password"}`},
+		{"/api/auth/password", `{"current": "wrong password", "new": "another long password"}`},
+	} {
+		release := foxauth.HoldHashSlots()
+		for range 35 { // more than either limit
+			ctx, leave := context.WithCancel(t.Context())
+			env.Store.afterPasswordHash = leave // the request ends when only the hash is missing
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, c.path, strings.NewReader(c.body))
+			req.AddCookie(cookie)
+			done := make(chan struct{})
+			rec := httptest.NewRecorder()
+			go func() {
+				defer close(done)
+				env.Auth.Handler().ServeHTTP(rec, req)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				release()
+				t.Fatalf("%s still waits", c.path)
+			}
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("%s answered %d %s", c.path, rec.Code, rec.Body)
+			}
+		}
+		release()
+		env.Store.afterPasswordHash = nil
+	}
+	if logs.String() != "" {
+		t.Errorf("log = %q", logs.String())
+	}
+	if status, body, _ := env.PostLogin("fox", goodPassword); status != http.StatusOK {
+		t.Errorf("afterwards the right password answered %d %s", status, body)
 	}
 }

@@ -148,7 +148,7 @@ func (a *Auth) admitOIDC(ctx context.Context, hash []byte) (invite []byte, err e
 }
 
 // newOIDCUser fills a new account with what the provider says. This is the only time the profile is
-// read: later it belongs to the person here.
+// read: what the person changes at the provider later does not show here.
 func (a *Auth) newOIDCUser(id oidcIdentity) NewUser {
 	nu := NewUser{
 		User:   User{ID: newID(), Role: a.oidc.role(id), CreatedAt: a.cfg.Now()},

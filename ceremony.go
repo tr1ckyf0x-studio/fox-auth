@@ -14,9 +14,12 @@ import (
 // ceremonyTTL is how long a person has for what is in between.
 const ceremonyTTL = 10 * time.Minute
 
-// The cookies' names are the session cookie's with a suffix, so the same rules apply to all.
-func (a *Auth) passkeyCookieName() string { return a.cookieName() + "-passkey" }
-func (a *Auth) oidcCookieName() string    { return a.cookieName() + "-oidc" }
+// The cookies' names are the session cookie's with a suffix, so the same rules apply to all. Each kind of
+// ceremony has its own: a sign-in page may begin one whenever it is opened, and in another tab that
+// must not end a registration.
+func (a *Auth) passkeyLoginCookieName() string    { return a.cookieName() + "-passkey-login" }
+func (a *Auth) passkeyRegisterCookieName() string { return a.cookieName() + "-passkey-register" }
+func (a *Auth) oidcCookieName() string            { return a.cookieName() + "-oidc" }
 
 // saveCeremony stores state, as JSON, under a new token of the given kind. userID is empty for a
 // sign-in, which belongs to nobody yet.

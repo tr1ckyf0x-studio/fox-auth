@@ -36,14 +36,15 @@ func (a *Auth) handleSessions(w http.ResponseWriter, r *http.Request) {
 	now := a.cfg.Now()
 	out := make([]apiSession, 0, len(sessions)) // [] and not null for none
 	for _, s := range sessions {
-		if !now.Before(s.ExpiresAt) { // expired, and only waiting for the sweep
+		end := a.sessionEnd(s)
+		if !now.Before(end) { // expired, and only waiting for the sweep
 			continue
 		}
 		out = append(out, apiSession{
 			ID: s.ID, UserAgent: s.UserAgent, Current: s.ID == current.ID,
 			CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339),
 			LastSeen:  s.LastSeen.UTC().Format(time.RFC3339),
-			ExpiresAt: s.ExpiresAt.UTC().Format(time.RFC3339),
+			ExpiresAt: end.UTC().Format(time.RFC3339),
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -115,9 +116,9 @@ func (a *Auth) checkOwnPassword(w http.ResponseWriter, r *http.Request, user Use
 		tooManyAttempts(w, retry)
 		return "", false
 	}
-	match, _, err := a.verify(hash, password)
+	match, _, err := a.verify(r.Context(), hash, password)
 	if err != nil {
-		a.byAccount.giveBack(key) // an unreadable hash is a fault of ours, not a guess
+		a.byAccount.giveBack(key) // an unreadable hash is a fault of ours, and who left the queue has not guessed
 		a.fail(w, r, "check current password", err)
 		return "", false
 	}
@@ -145,7 +146,7 @@ func (a *Auth) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	newHash, err := a.hash(req.New)
+	newHash, err := a.hash(r.Context(), req.New)
 	if err != nil {
 		a.fail(w, r, "hash password", err)
 		return
@@ -199,7 +200,7 @@ func (a *Auth) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		a.byReset.giveBack(key)
 		return
 	}
-	hash, err := a.hash(req.New)
+	hash, err := a.hash(r.Context(), req.New)
 	if err != nil {
 		a.byReset.giveBack(key)
 		a.fail(w, r, "hash password", err)

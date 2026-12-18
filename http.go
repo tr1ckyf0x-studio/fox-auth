@@ -215,9 +215,14 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Without a user or a password the check still runs, against a hash nobody can match.
 	unknown := hash == ""
 	if unknown {
-		hash = a.dummyHash()
+		hash = a.dummyHash
 	}
-	match, outdated, err := a.verify(hash, req.Password)
+	match, outdated, err := a.verify(r.Context(), hash, req.Password)
+	if err != nil && r.Context().Err() != nil {
+		refund() // the visitor left before the password was checked, so it was no guess
+		a.fail(w, r, "check password", err)
+		return
+	}
 	if err != nil {
 		// A stored hash we cannot read is a fault of ours, but the visitor learns only that it failed.
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: unreadable password hash", "user", user.ID)
@@ -344,7 +349,7 @@ func (a *Auth) userForLogin(r *http.Request, login string) (User, string, error)
 // returns the hash that is stored now. The sign-in has succeeded whatever else happens here, so
 // other failures are only logged and leave the old hash in place.
 func (a *Auth) upgradeHash(r *http.Request, userID, old, password string) (current string, replaced bool) {
-	hash, err := a.hash(password)
+	hash, err := a.hash(r.Context(), password)
 	if err == nil {
 		err = a.store.ReplacePasswordHash(r.Context(), userID, old, hash)
 	}

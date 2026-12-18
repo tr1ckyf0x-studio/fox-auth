@@ -217,8 +217,8 @@ func TestPasskeyCookie(t *testing.T) {
 		publicURL, name string
 		secure          bool
 	}{
-		{"https://example.com", "__Host-foxauth-passkey", true},
-		{"http://localhost", "foxauth-passkey", false},
+		{"https://example.com", "__Host-foxauth-passkey-login", true},
+		{"http://localhost", loginCookie, false},
 	} {
 		t.Run(tc.publicURL, func(t *testing.T) {
 			env := newTestAuth(t, func(c *foxauth.Config) { c.PublicURL = tc.publicURL })
@@ -254,45 +254,47 @@ func TestPasskeyCookie(t *testing.T) {
 	}
 }
 
-// replay puts back the ceremony cookie that a finish has cleared.
-func (e *testEnv) replay(secret string) {
-	e.Client.Jar.SetCookies(mustURL(e.t, e.Server.URL), []*http.Cookie{{Name: "foxauth-passkey", Value: secret, Path: "/"}})
+const loginCookie, registerCookie, oidcCookie = "foxauth-passkey-login", "foxauth-passkey-register", "foxauth-oidc"
+
+// setCookie puts a cookie into the browser, for example one that a finish has cleared.
+func (e *testEnv) setCookie(name, value string) {
+	e.Client.Jar.SetCookies(mustURL(e.t, e.Server.URL), []*http.Cookie{{Name: name, Value: value, Path: "/"}})
 }
 
-func (e *testEnv) ceremonySecret() string {
+func (e *testEnv) cookie(name string) string {
 	e.t.Helper()
 	for _, c := range e.Client.Jar.Cookies(mustURL(e.t, e.Server.URL)) {
-		if c.Name == "foxauth-passkey" {
+		if c.Name == name {
 			return c.Value
 		}
 	}
-	e.t.Fatal("no ceremony cookie")
+	e.t.Fatalf("no cookie %s", name)
 	return ""
 }
 
 func TestPasskeyChallengeIsSingleUse(t *testing.T) {
 	env, _, d, _ := foxWithPasskey(t, nil)
 	other := newDevice()
-	registration, secret := other.create(t, env.beginPasskey()), env.ceremonySecret()
+	registration, secret := other.create(t, env.beginPasskey()), env.cookie(registerCookie)
 	// A failure uses the state up as well as a success does.
 	status, body, _ := env.Post(registerFinish, "{}")
 	wantError(t, status, body, http.StatusBadRequest, "invalid_passkey")
-	env.replay(secret)
+	env.setCookie(registerCookie, secret)
 	status, body, _ = env.Post(registerFinish, registration)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 
-	signIn, secret := d.get(t, env.beginPasskeyLogin()), env.ceremonySecret()
+	signIn, secret := d.get(t, env.beginPasskeyLogin()), env.cookie(loginCookie)
 	if status, body, _ := env.Post(loginFinish, signIn); status != http.StatusOK {
 		t.Fatalf("sign-in: %d %s", status, body)
 	}
-	env.replay(secret)
+	env.setCookie(loginCookie, secret)
 	status, body, _ = env.Post(loginFinish, signIn)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 
-	signIn, secret = d.get(t, env.beginPasskeyLogin()), env.ceremonySecret()
+	signIn, secret = d.get(t, env.beginPasskeyLogin()), env.cookie(loginCookie)
 	status, body, _ = env.Post(loginFinish, "{}")
 	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
-	env.replay(secret)
+	env.setCookie(loginCookie, secret)
 	status, body, _ = env.Post(loginFinish, signIn)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 }
@@ -352,10 +354,13 @@ func TestPasskeyWithUnrequestedExtensions(t *testing.T) {
 
 func TestPasskeyCeremoniesAreNotInterchangeable(t *testing.T) {
 	env, _, d, _ := foxWithPasskey(t, nil)
+	// The cookies differ, so the secret is put where the other ceremony looks for its own.
 	registration := newDevice().create(t, env.beginPasskey())
+	env.setCookie(loginCookie, env.cookie(registerCookie))
 	status, body, _ := env.Post(loginFinish, registration)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 	signIn := d.get(t, env.beginPasskeyLogin())
+	env.setCookie(registerCookie, env.cookie(loginCookie))
 	status, body, _ = env.Post(registerFinish, signIn)
 	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired")
 
@@ -364,6 +369,19 @@ func TestPasskeyCeremoniesAreNotInterchangeable(t *testing.T) {
 	env.beginPasskeyLogin()
 	status, body, _ = env.Post(loginFinish, old)
 	wantError(t, status, body, http.StatusUnauthorized, "invalid_credentials")
+}
+
+// A sign-in page begins a ceremony when it is opened. In another tab it must not end a registration.
+func TestPasskeySignInInAnotherTab(t *testing.T) {
+	env, _, d, _ := foxWithPasskey(t, nil)
+	registration := newDevice().create(t, env.beginPasskey())
+	signIn := d.get(t, env.beginPasskeyLogin())
+	if status, body, _ := env.Post(registerFinish, registration); status != http.StatusCreated {
+		t.Errorf("registration: %d %s", status, body)
+	}
+	if status, body, _ := env.Post(loginFinish, signIn); status != http.StatusOK {
+		t.Errorf("sign-in: %d %s", status, body)
+	}
 }
 
 func TestPasskeyWrongOrigin(t *testing.T) {

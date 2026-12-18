@@ -3,6 +3,7 @@ package foxauth
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -116,12 +117,11 @@ type Auth struct {
 	// letters counts what inBackground has started, see Wait.
 	letters sync.WaitGroup
 	// verify and hash check and make password hashes, see useArgon; tests replace them to count the calls.
-	verify func(hash, password string) (ok, outdated bool, err error)
-	hash   func(password string) (string, error)
+	verify func(ctx context.Context, hash, password string) (ok, outdated bool, err error)
+	hash   func(ctx context.Context, password string) (string, error)
 	// dummyHash is checked when there is no password to check, so that an unknown account costs
-	// the same time as a known one. It is made on first use: hashing takes a moment and most
-	// programs that import the library never get a failed sign-in.
-	dummyHash func() string
+	// the same time as a known one.
+	dummyHash string
 }
 
 // New checks cfg, fills in the defaults and returns the Auth.
@@ -173,13 +173,11 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 // with anything else.
 func (a *Auth) useArgon(p argonParams) {
 	a.hash, a.verify = p.hash, p.verify
-	a.dummyHash = sync.OnceValue(func() string {
-		h, err := p.hash("foxauth: nobody has this password")
-		if err != nil {
-			panic(err) // only when the system has no randomness
-		}
-		return h
-	})
+	// Random bytes in place of a real hash, so no password matches it and New need not hash anything.
+	salt, key := make([]byte, saltLen), make([]byte, keyLen)
+	rand.Read(salt) // never fails, see its documentation
+	rand.Read(key)
+	a.dummyHash = p.encode(salt, key)
 }
 
 // normalize works on its own copy of the config, so the caller's value is never changed.
@@ -241,10 +239,19 @@ func (c *Config) normalize() error {
 	}
 	c.TrustedProxies = slices.Clone(c.TrustedProxies)
 
-	defaultDuration(&c.SessionTTL, 90*24*time.Hour)
-	defaultDuration(&c.InviteTTL, 7*24*time.Hour)
-	defaultDuration(&c.ResetTTL, 24*time.Hour)
-	defaultDuration(&c.ConfirmTTL, 24*time.Hour)
+	for _, ttl := range []struct {
+		name     string
+		value    *time.Duration
+		fallback time.Duration
+	}{
+		{"SessionTTL", &c.SessionTTL, 90 * 24 * time.Hour}, {"InviteTTL", &c.InviteTTL, 7 * 24 * time.Hour},
+		{"ResetTTL", &c.ResetTTL, 24 * time.Hour}, {"ConfirmTTL", &c.ConfirmTTL, 24 * time.Hour},
+	} {
+		if *ttl.value < 0 { // whatever it is for would have expired before it began
+			return fmt.Errorf("foxauth: %s %v is negative", ttl.name, *ttl.value)
+		}
+		*ttl.value = cmp.Or(*ttl.value, ttl.fallback)
+	}
 
 	defaultString(&c.Links.Invite, "/invite")
 	defaultString(&c.Links.Setup, "/setup")
@@ -309,12 +316,6 @@ func cleanPublicURL(raw string) (string, error) {
 
 func httpsOrLocalhost(u *url.URL) bool {
 	return u.Scheme == "https" || u.Scheme == "http" && u.Hostname() == "localhost"
-}
-
-func defaultDuration(d *time.Duration, def time.Duration) {
-	if *d == 0 {
-		*d = def
-	}
 }
 
 func defaultString(s *string, def string) {

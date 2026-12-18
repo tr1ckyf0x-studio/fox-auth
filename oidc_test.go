@@ -173,23 +173,11 @@ func TestOIDCChecks(t *testing.T) {
 	}
 }
 
-func (e *testEnv) oidcSecret() string {
-	e.t.Helper()
-	for _, c := range e.Client.Jar.Cookies(mustURL(e.t, e.Server.URL)) {
-		if c.Name == "foxauth-oidc" {
-			return c.Value
-		}
-	}
-	e.t.Fatal("no ceremony cookie")
-	return ""
-}
-
-// A callback works once, whether it succeeded or failed, and only in the browser that began.
 func TestOIDCCallbackIsSingleUse(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	for _, first := range []string{"/", "/login?error=ceremony_expired"} {
 		callback := p.approve(env.beginOIDC(""), otto())
-		secret := env.oidcSecret()
+		secret := env.cookie(oidcCookie)
 		used := callback
 		if first != "/" {
 			used += "x" // the state is wrong
@@ -197,7 +185,7 @@ func TestOIDCCallbackIsSingleUse(t *testing.T) {
 		env.Browser().wantRedirect(callback, "/login?error=ceremony_expired")
 		env.wantRedirect(used, first)
 		env.wantRedirect(callback, "/login?error=ceremony_expired") // without the cookie
-		env.Client.Jar.SetCookies(mustURL(t, env.Server.URL), []*http.Cookie{{Name: "foxauth-oidc", Value: secret, Path: "/"}})
+		env.setCookie(oidcCookie, secret)
 		env.wantRedirect(callback, "/login?error=ceremony_expired")
 	}
 }
@@ -209,7 +197,7 @@ func TestOIDCCookie(t *testing.T) {
 		secure          bool
 	}{
 		{"https://example.com", "__Host-foxauth-oidc", true},
-		{"http://localhost", "foxauth-oidc", false},
+		{"http://localhost", oidcCookie, false},
 	} {
 		t.Run(tc.publicURL, func(t *testing.T) {
 			env := newTestAuth(t, func(c *foxauth.Config) { p.configure(c); c.PublicURL = tc.publicURL })
@@ -253,7 +241,7 @@ func TestOIDCStateIsNoPasskeyState(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	env.beginPasskeyLogin()
 	callback := p.approve(env.beginOIDC(""), otto())
-	env.Client.Jar.SetCookies(mustURL(t, env.Server.URL), []*http.Cookie{{Name: "foxauth-oidc", Value: env.ceremonySecret(), Path: "/"}})
+	env.setCookie(oidcCookie, env.cookie(loginCookie))
 	env.wantRedirect(callback, "/login?error=ceremony_expired")
 }
 
@@ -1145,7 +1133,7 @@ func TestOIDCFailuresAreLoggedWithoutSecrets(t *testing.T) {
 				c.before(p)
 			}
 			callback := p.approve(env.beginOIDC(""), otto())
-			secrets := []string{env.oidcSecret(), clientSecret, "access-token", "eyJ", "no userinfo", "private", "12345", "sub-1", "otto", "Otto"}
+			secrets := []string{env.cookie(oidcCookie), clientSecret, "access-token", "eyJ", "no userinfo", "private", "12345", "sub-1", "otto", "Otto"}
 			for _, values := range mustURL(t, callback).Query() {
 				secrets = append(secrets, values...)
 			}
