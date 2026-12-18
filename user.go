@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Identifier is what a person types, besides the password, to sign in.
@@ -56,8 +57,23 @@ var (
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,31}$`)
 
+// isASCII is checked before lower-casing: Unicode case folding maps some other
+// characters onto ASCII letters (the Kelvin sign K becomes "k", a dotted capital
+// İ becomes "i"), which would let a look-alike name take over a real one.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 // normalizeUsername lower-cases and trims a username and checks its shape.
 func normalizeUsername(s string) (string, error) {
+	if !isASCII(s) {
+		return "", ErrInvalidUsername
+	}
 	s = strings.ToLower(strings.TrimSpace(s))
 	if !usernamePattern.MatchString(s) {
 		return "", ErrInvalidUsername
@@ -68,6 +84,9 @@ func normalizeUsername(s string) (string, error) {
 // normalizeEmail lower-cases and trims an address. Only a bare address is
 // accepted: "Name <a@b>" is a different thing from what a sign-up form asks for.
 func normalizeEmail(s string) (string, error) {
+	if !isASCII(s) { // see isASCII
+		return "", ErrInvalidEmail
+	}
 	s = strings.TrimSpace(s)
 	addr, err := mail.ParseAddress(s)
 	if err != nil || addr.Name != "" || addr.Address != s || len(s) > 254 {

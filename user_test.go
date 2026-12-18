@@ -17,7 +17,7 @@ func TestNormalizeUsername(t *testing.T) {
 			t.Errorf("%q refused: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "a", "a b", "me@example.com", ".ab", "-ab", strings.Repeat("a", 33)} {
+	for _, bad := range []string{"", "a", "a b", "me@example.com", ".ab", "-ab", "\u212Aate", "İvan", "вася", strings.Repeat("a", 33)} {
 		if _, err := foxauth.NormalizeUsername(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -29,7 +29,7 @@ func TestNormalizeEmail(t *testing.T) {
 	if err != nil || got != "me@example.com" {
 		t.Fatalf("got %q, %v; want me@example.com", got, err)
 	}
-	for _, bad := range []string{"Me <me@example.com>", "me", ""} {
+	for _, bad := range []string{"Me <me@example.com>", "me", "", "\u212Aate@example.com", "вася@example.com"} {
 		if _, err := foxauth.NormalizeEmail(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}

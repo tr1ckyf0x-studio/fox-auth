@@ -24,7 +24,7 @@ const (
 	maxPasswordBytes = 256
 )
 
-// Parameters of new hashes (the OWASP-recommended Argon2id setting with 64 MiB).
+// Parameters of new hashes (RFC 9106's second recommended option: Argon2id, 64 MiB, 3 passes, 4 lanes).
 const (
 	argonMemory  = 64 * 1024 // KiB
 	argonTime    = 3
@@ -45,7 +45,8 @@ const (
 	maxKeyLen       = 64
 )
 
-// hashSlots limits concurrent hashes: each one takes 64 MiB or more.
+// hashSlots limits concurrent hashes. The worst case is 4 × 256 MiB when every
+// slot checks a foreign hash at the allowed maximum, and 4 × 64 MiB for our own.
 var hashSlots = make(chan struct{}, 4)
 
 func acquireHashSlot() (release func()) {
