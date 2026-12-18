@@ -138,15 +138,9 @@ func TestOIDCChecks(t *testing.T) {
 		"expired token": {tamper: func(env *testEnv, c map[string]any) {
 			c["exp"] = env.Clock.Now().Add(-time.Second).Unix()
 		}, code: "provider_error"},
-		"foreign key": {before: func(_ *testEnv, p *fakeProvider) {
-			// Signed under the name of a key the provider does not publish.
-			p.answer = func(w http.ResponseWriter, r *http.Request) {
-				stranger := newFakeProvider(t)
-				answerJSON(w, http.StatusOK, map[string]string{
-					"access_token": "a", "token_type": "Bearer", "id_token": stranger.sign(map[string]any{"iss": p.Issuer, "aud": clientID, "sub": "sub-1"}),
-				})
-			}
-		}, code: "provider_error"},
+		// Everything in these two tokens is right except the signature.
+		"foreign key": {before: func(_ *testEnv, p *fakeProvider) { p.signWith = p.foreignKey() }, code: "provider_error"},
+		"shared key":  {before: func(_ *testEnv, p *fakeProvider) { p.signWith = sharedKey() }, code: "provider_error"},
 		"no ID token": {before: func(_ *testEnv, p *fakeProvider) {
 			p.answer = func(w http.ResponseWriter, r *http.Request) {
 				answerJSON(w, http.StatusOK, map[string]string{"access_token": "a", "token_type": "Bearer"})
@@ -385,6 +379,19 @@ func TestOIDCKeyRotation(t *testing.T) {
 	env.wantOIDC(p, vlad())
 }
 
+// Some providers take the client's secret in the body only. The library finds that out by a refused
+// call, which must not happen at every sign-in: to a provider it looks like an attack.
+func TestOIDCSecretInTheBody(t *testing.T) {
+	env, p := newOIDCAuth(t, openOIDC)
+	p.inBody = true
+	for range 3 {
+		env.wantOIDC(p, vlad())
+	}
+	if p.refusedClients != 1 {
+		t.Errorf("%d refused calls over 3 sign-ins, want 1", p.refusedClients)
+	}
+}
+
 func TestOIDCHTTPTimeout(t *testing.T) {
 	env, _ := newOIDCAuth(t, nil)
 	if got := env.Auth.OIDCTimeout(); got != 10*time.Second {
@@ -435,13 +442,17 @@ func TestOIDCGroupsFromUserinfo(t *testing.T) {
 	if p.userinfoCalls != calls {
 		t.Error("userinfo was asked although the ID token had the claim")
 	}
+	env.wantOIDC(p, vlad()) // an admin again
 	p.userinfo = map[string]any{"sub": "another", "roles": []string{"den"}}
 	env.wantOIDCRefused(p, vlad(), "provider_error")
-	// An answer that did not come is not "no groups": nobody may lose a role by it.
+	// An answer that did not come is not "no groups": nobody may lose a role or a session by it.
 	p.userinfo = nil
 	env.wantOIDCRefused(p, vlad(), "provider_error")
 	if u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1"); err != nil || u.Role != foxauth.RoleAdmin {
 		t.Errorf("role %q, %v", u.Role, err)
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions`); n != 1 {
+		t.Errorf("%d sessions, want the one since the last change of groups", n)
 	}
 }
 
@@ -463,6 +474,96 @@ func TestOIDCRoleFollowsGroup(t *testing.T) {
 		if u := env.wantOIDC(p, vlad().but(c.groups)); u.Role != c.role {
 			t.Errorf("groups %v gave %q", c.groups, u.Role)
 		}
+	}
+}
+
+// Somebody whom the provider takes out of the group loses everything at the next sign-in that says
+// so, not only that sign-in: the role, and the sessions open elsewhere.
+func TestOIDCLeavingTheGroupEndsEverything(t *testing.T) {
+	for _, adminGroup := range []string{"boss", ""} {
+		for name, c := range map[string]struct {
+			groups   person
+			admitted bool
+		}{
+			"no groups claim":     {person{"groups": nil}, false},
+			"no groups at all":    {person{"groups": []string{}}, false},
+			"admin group only":    {person{"groups": []string{"boss"}}, false},
+			"required group only": {person{"groups": []string{"den"}}, true},
+		} {
+			t.Run(fmt.Sprintf("%s, AdminGroup %q", name, adminGroup), func(t *testing.T) {
+				env, p := newOIDCAuth(t, withGroups("den", adminGroup))
+				p.userinfo = map[string]any{"sub": "sub-1"}
+				env.AddPasswordUser("cat", "")
+				bystander := env.Browser()
+				bystander.SignIn("cat")
+				laptop := env.Browser()
+				if location := laptop.oidcLogin(p, vlad().but(person{"groups": []string{"den", "boss"}})); location != "/" {
+					t.Fatalf("led to %q", location)
+				}
+				u, err := env.Store.UserByIdentity(t.Context(), p.Issuer, "sub-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := env.Store.SyncRole(t.Context(), u.ID, foxauth.RoleAdmin); err != nil { // the last one, too
+					t.Fatal(err)
+				}
+
+				phone, want, status := env.Browser(), "/login?error=no_access", http.StatusUnauthorized
+				if c.admitted {
+					want, status = "/", http.StatusOK
+				}
+				if location := phone.oidcLogin(p, vlad().but(c.groups)); location != want {
+					t.Fatalf("led to %q, want %q", location, want)
+				}
+				phone.wantMe(status)
+				laptop.wantMe(status)
+				bystander.wantMe(http.StatusOK)
+
+				role := foxauth.RoleAdmin
+				if adminGroup != "" {
+					role = foxauth.RoleUser
+				}
+				if u, err = env.Store.UserByID(t.Context(), u.ID); err != nil || u.Role != role {
+					t.Errorf("stored role %q, %v, want %q", u.Role, err, role)
+				}
+			})
+		}
+	}
+}
+
+// The cookie goes with the session, but only if the session was of the account that is shut out.
+func TestOIDCLeavingTheGroupInTheSameBrowser(t *testing.T) {
+	env, p := newOIDCAuth(t, withGroups("den", ""))
+	hasCookie := func() bool {
+		for _, c := range env.Client.Jar.Cookies(mustURL(t, env.Server.URL)) {
+			if c.Name == "foxauth" {
+				return true
+			}
+		}
+		return false
+	}
+	in, out := vlad().but(person{"groups": "den"}), vlad().but(person{"groups": "cats"})
+	env.oidcLogin(p, in)
+	env.wantMe(http.StatusOK)
+	if location := env.oidcLogin(p, out); location != "/login?error=no_access" || hasCookie() {
+		t.Errorf("led to %q, cookie kept: %v", location, hasCookie())
+	}
+
+	env.AddPasswordUser("cat", "")
+	env.SignIn("cat")
+	if location := env.oidcLogin(p, out); location != "/login?error=no_access" || !hasCookie() {
+		t.Errorf("led to %q, cookie kept: %v", location, hasCookie())
+	}
+	env.wantMe(http.StatusOK)
+}
+
+func TestOIDCShutOutFaultIsInternal(t *testing.T) {
+	env, p := newOIDCAuth(t, withGroups("den", "boss"))
+	u := env.wantOIDC(p, vlad().but(person{"groups": []string{"den", "boss"}}))
+	env.Exec(`CREATE TRIGGER no_less BEFORE UPDATE ON auth_users BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	env.wantOIDCRefused(p, vlad().but(person{"groups": "cats"}), "internal")
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_sessions WHERE user_id = ?`, u.ID); n != 1 {
+		t.Errorf("%d sessions: half of the change was kept", n)
 	}
 }
 
@@ -981,6 +1082,12 @@ func TestOIDCFailuresAreLoggedWithoutSecrets(t *testing.T) {
 		"userinfo": {groups: "den", before: func(p *fakeProvider) {
 			p.userinfo = map[string]any{"sub": "private-subject"}
 		}, level: "WARN", want: "userinfo"},
+		"userinfo fails": {groups: "den", before: func(p *fakeProvider) {}, level: "WARN", want: "ask userinfo: answered 500"},
+		"foreign key":    {before: func(p *fakeProvider) { p.signWith = p.foreignKey() }, level: "WARN", want: "failed to verify signature"},
+		"shared key":     {before: func(p *fakeProvider) { p.signWith = sharedKey() }, level: "WARN", want: "unexpected signature algorithm"},
+		"no groups claim": {groups: "den", before: func(p *fakeProvider) {
+			p.userinfo = map[string]any{"sub": "sub-1"}
+		}, level: "WARN", want: "claim=groups"},
 		"denied":    {query: "&error=access_denied", level: "DEBUG", want: "access_denied"},
 		"no access": {groups: "den", before: func(p *fakeProvider) { p.userinfo = map[string]any{"sub": "sub-1"} }, level: "DEBUG", want: "no_access"},
 	} {
@@ -993,7 +1100,7 @@ func TestOIDCFailuresAreLoggedWithoutSecrets(t *testing.T) {
 				c.before(p)
 			}
 			callback := p.approve(env.beginOIDC(""), vlad())
-			secrets := []string{env.oidcSecret(), clientSecret, "access-token", "eyJ", "private", "12345", "sub-1", "vlad", "Vlad"}
+			secrets := []string{env.oidcSecret(), clientSecret, "access-token", "eyJ", "no userinfo", "private", "12345", "sub-1", "vlad", "Vlad"}
 			for _, values := range mustURL(t, callback).Query() {
 				secrets = append(secrets, values...)
 			}

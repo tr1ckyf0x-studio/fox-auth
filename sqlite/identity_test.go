@@ -156,3 +156,56 @@ func TestDeleteUserRemovesIdentitiesWithoutForeignKeys(t *testing.T) {
 	}
 	register(t, s, external("u2", "fox", "sub-1")) // the person may come back
 }
+
+func TestHalfAnIdentityIsRefused(t *testing.T) {
+	s := newStore(t)
+	for _, half := range [][2]string{{issuer, ""}, {"", "sub-1"}} {
+		n := newUser("u1", "fox", "")
+		n.Issuer, n.Subject = half[0], half[1]
+		if _, err := s.CreateUser(t.Context(), n); err == nil {
+			t.Errorf("CreateUser accepted %q", half)
+		}
+		if _, err := s.Register(t.Context(), n, nil); err == nil {
+			t.Errorf("Register accepted %q", half)
+		}
+	}
+	if users, err := s.Users(t.Context()); err != nil || len(users) != 0 {
+		t.Errorf("%d users, %v", len(users), err)
+	}
+}
+
+func TestShutOut(t *testing.T) {
+	for _, demote := range []bool{true, false} {
+		s := newStore(t)
+		ctx := t.Context()
+		addAdmin(t, s, "u1", "fox") // the last admin, which is no protection here
+		addAdmin(t, s, "u2", "cat")
+		if err := s.SyncRole(ctx, "u2", foxauth.RoleUser); err != nil {
+			t.Fatal(err)
+		}
+		for i, user := range []string{"u1", "u1", "u2"} {
+			id := fmt.Sprint("s", i)
+			if err := s.CreateSession(ctx, user, sessionAt(id, t0), []byte(id)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.ShutOut(ctx, "u1", demote); err != nil {
+			t.Fatal(err)
+		}
+		want := foxauth.RoleAdmin
+		if demote {
+			want = foxauth.RoleUser
+		}
+		if u, err := s.UserByID(ctx, "u1"); err != nil || u.Role != want {
+			t.Errorf("demote %v: role %q, %v", demote, u.Role, err)
+		}
+		mine, _ := s.Sessions(ctx, "u1")
+		others, _ := s.Sessions(ctx, "u2")
+		if len(mine) != 0 || len(others) != 1 {
+			t.Errorf("demote %v: %d sessions left, %d of another user", demote, len(mine), len(others))
+		}
+		if err := s.ShutOut(ctx, "nobody", demote); err != nil {
+			t.Errorf("demote %v: an account that is gone: %v", demote, err)
+		}
+	}
+}

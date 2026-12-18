@@ -26,7 +26,7 @@ const (
 	oidcStart    = "/api/auth/oidc/start"
 	oidcCallback = "/api/auth/oidc/callback"
 	clientID     = "fox-den"
-	clientSecret = "client-secret"
+	clientSecret = "client-secret-long-enough-to-sign-with"
 )
 
 // person is what the provider says about somebody, besides the fields every token has.
@@ -47,10 +47,12 @@ type fakeProvider struct {
 	userinfo  map[string]any      // answer of the userinfo endpoint; nil: 500
 	tamper    func(claims map[string]any)
 	answer    http.HandlerFunc // replaces the token endpoint, when set
+	signWith  *jose.SigningKey // signs the ID tokens instead of key, when set
+	inBody    bool             // the client's secret is accepted in the body only
 	down      bool             // discovery answers 503
 	entered   chan struct{}    // if set, discovery says here that it was asked, and waits on it for leave
 
-	discoveries, discovering, tokenCalls, userinfoCalls int
+	discoveries, discovering, tokenCalls, refusedClients, userinfoCalls int
 }
 
 type approval struct {
@@ -107,6 +109,16 @@ func (p *fakeProvider) rotateKey() {
 	p.with(func() { p.key, p.keyID = key, p.keyID+1 })
 }
 
+// foreignKey is a key of somebody else under the name of the provider's own.
+func (p *fakeProvider) foreignKey() *jose.SigningKey {
+	return &jose.SigningKey{Algorithm: jose.ES256, Key: p.jwk(newFakeProvider(p.t).key)}
+}
+
+// sharedKey signs with the client's secret, which is no proof: the service knows it as well.
+func sharedKey() *jose.SigningKey {
+	return &jose.SigningKey{Algorithm: jose.HS256, Key: []byte(clientSecret)}
+}
+
 func (p *fakeProvider) jwk(key any) jose.JSONWebKey {
 	return jose.JSONWebKey{Key: key, KeyID: fmt.Sprint(p.keyID), Algorithm: "ES256", Use: "sig"}
 }
@@ -159,14 +171,20 @@ func (p *fakeProvider) serveToken(w http.ResponseWriter, r *http.Request) {
 		p.answer(w, r)
 		return
 	}
+	id, secret, _ := r.BasicAuth()
+	if p.inBody {
+		id, secret = r.PostFormValue("client_id"), r.PostFormValue("client_secret")
+	}
+	if id != clientID || secret != clientSecret {
+		p.refusedClients++
+		answerJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
 	code := r.FormValue("code")
 	a, known := p.approvals[code]
 	delete(p.approvals, code)
-	id, secret, _ := r.BasicAuth()
 	sum := sha256.Sum256([]byte(r.FormValue("code_verifier")))
 	switch {
-	case id != clientID || secret != clientSecret:
-		answerJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 	case !known, r.FormValue("grant_type") != "authorization_code",
 		r.FormValue("redirect_uri") != "http://localhost"+oidcCallback,
 		base64.RawURLEncoding.EncodeToString(sum[:]) != a.challenge:
@@ -189,7 +207,11 @@ func (p *fakeProvider) serveToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *fakeProvider) sign(claims map[string]any) string {
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: p.jwk(p.key)}, nil)
+	key := jose.SigningKey{Algorithm: jose.ES256, Key: p.jwk(p.key)}
+	if p.signWith != nil {
+		key = *p.signWith
+	}
+	signer, err := jose.NewSigner(key, nil)
 	if err != nil {
 		p.t.Error(err)
 		return ""

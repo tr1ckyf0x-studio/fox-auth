@@ -32,6 +32,9 @@ func TestNewRejects(t *testing.T) {
 		{"OIDC without ClientID", func(c *foxauth.Config) {
 			c.OIDC = &foxauth.OIDCConfig{Issuer: "https://idp.example.com"}
 		}, "OIDC.ClientID"},
+		{"OIDC without the openid scope", func(c *foxauth.Config) {
+			c.OIDC = &foxauth.OIDCConfig{Issuer: "https://idp.example.com", ClientID: "id", Scopes: []string{"profile", "groups"}}
+		}, "OIDC.Scopes"},
 		{"OIDC over plain http", func(c *foxauth.Config) {
 			c.OIDC = &foxauth.OIDCConfig{Issuer: "http://idp.example.com", ClientID: "id"}
 		}, "OIDC.Issuer"},

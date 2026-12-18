@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +51,13 @@ type OIDCConfig struct {
 	Issuer                 string // exactly as the provider writes it, a trailing slash included
 	ClientID, ClientSecret string
 	Scopes                 []string // default: openid profile email; "openid" must be among them
-	GroupsClaim            string   // the claim with a person's groups, "groups" by default
+	// GroupsClaim is the claim with a person's groups, "groups" by default. It is read from the ID
+	// token or else from userinfo. If it is in neither, the person counts as in no group and the log
+	// gets a warning: usually Scopes lacks the one with which the provider sends the claim.
+	GroupsClaim string
 	// RequiredGroup lets in only its members, whatever Registration says. It is checked at every
-	// sign-in, not during a session. Empty: Registration decides who gets an account.
+	// sign-in, not during a session; a sign-in that finds somebody no longer in it also ends their
+	// other sessions. Empty: Registration decides who gets an account.
 	RequiredGroup string
 	// AdminGroup makes its members admins and everybody else users, at every sign-in. Empty: the
 	// provider has no say in roles.
@@ -75,7 +80,7 @@ type Auth struct {
 	csrf  *http.CrossOriginProtection
 	// webauthn checks passkeys, see passkey.go.
 	webauthn *webauthn.WebAuthn
-	// oidc talks to the provider, see oidc.go. It is nil without Config.OIDC.
+	// oidc talks to the provider, see oidc_client.go. It is nil without Config.OIDC.
 	oidc *oidcClient
 
 	sweepMu   sync.Mutex
@@ -216,6 +221,9 @@ func (c *Config) normalize() error {
 		copied := *o
 		if len(copied.Scopes) == 0 {
 			copied.Scopes = []string{"openid", "profile", "email"}
+		}
+		if !slices.Contains(copied.Scopes, "openid") { // without it the provider sends no ID token
+			return errors.New(`foxauth: OIDC.Scopes must include "openid"`)
 		}
 		if copied.GroupsClaim == "" {
 			copied.GroupsClaim = "groups"

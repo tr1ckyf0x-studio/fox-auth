@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 )
@@ -15,14 +16,36 @@ const (
 	maxNumberedNames = 20
 )
 
+// admits says whether the person is in the required group, if there is one.
+func (c *oidcClient) admits(id oidcIdentity) bool {
+	return c.cfg.RequiredGroup == "" || slices.Contains(id.groups, c.cfg.RequiredGroup)
+}
+
+// refuseOIDC turns away somebody who is not in the required group. If they have an account, they were
+// in it once, and what that gave them ends now: the sessions on every device and, where the provider
+// decides the roles, the role. The result is always an error, for finishOIDC to return.
+func (a *Auth) refuseOIDC(w http.ResponseWriter, r *http.Request, id oidcIdentity) error {
+	refusal := &oidcRefusal{oidcNoAccess, "not in the required group"}
+	user, err := a.store.UserByIdentity(r.Context(), a.oidc.cfg.Issuer, id.subject)
+	if errors.Is(err, ErrNotFound) {
+		return refusal
+	}
+	if err != nil {
+		return fmt.Errorf("find user to shut out: %w", err)
+	}
+	if err := a.store.ShutOut(r.Context(), user.ID, a.oidc.cfg.AdminGroup != ""); err != nil {
+		return fmt.Errorf("shut out: %w", err)
+	}
+	if current, ok := UserFrom(r.Context()); ok && current.ID == user.ID {
+		a.clearCookie(w)
+	}
+	return refusal
+}
+
 // oidcUser returns the id of the account of a person the provider vouches for, and makes the
 // account if the person may have one. Only the issuer and the subject find an account: the name
 // and the address are whatever the provider lets people write there.
 func (a *Auth) oidcUser(ctx context.Context, id oidcIdentity, invite []byte) (userID string, err error) {
-	// At every sign-in, so that somebody taken out of the group is out here too.
-	if group := a.oidc.cfg.RequiredGroup; group != "" && !slices.Contains(id.groups, group) {
-		return "", &oidcRefusal{oidcNoAccess, "not in the required group"}
-	}
 	userID, err = a.knownOIDCUser(ctx, id)
 	if !errors.Is(err, ErrNotFound) {
 		return userID, err

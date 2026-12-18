@@ -49,7 +49,8 @@ type User struct {
 type NewUser struct {
 	User
 	PasswordHash string
-	// Issuer and Subject name the person at an OIDC provider. Both empty: no such identity.
+	// Issuer and Subject name the person at an OIDC provider. Both empty: no such identity;
+	// only one of them is an error.
 	Issuer, Subject string
 	// FixedRole keeps User.Role even when the account is made with an invite: the provider has
 	// decided the role then, and its word counts for more than the invite's.

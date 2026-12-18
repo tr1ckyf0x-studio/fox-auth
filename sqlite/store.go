@@ -144,6 +144,9 @@ func (s *Store) CreateUser(ctx context.Context, n foxauth.NewUser) (foxauth.User
 // insertUser needs a transaction: an address it took from another account must go back there if
 // the insert fails.
 func insertUser(ctx context.Context, q *sql.Tx, n foxauth.NewUser) (foxauth.User, error) {
+	if (n.Issuer == "") != (n.Subject == "") {
+		return foxauth.User{}, errors.New("foxauth/sqlite: insert user: Issuer and Subject must be given together")
+	}
 	if n.EmailConfirmed {
 		if err := releaseUnconfirmed(ctx, q, n.Email, n.ID); err != nil {
 			return foxauth.User{}, err
@@ -364,6 +367,26 @@ func (s *Store) SyncRole(ctx context.Context, userID string, role foxauth.Role) 
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return foxauth.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ShutOut(ctx context.Context, userID string, demote bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("foxauth/sqlite: shut out: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, userID); err != nil {
+		return fmt.Errorf("foxauth/sqlite: end sessions: %w", err)
+	}
+	if demote {
+		if _, err := tx.ExecContext(ctx, `UPDATE auth_users SET role = ? WHERE id = ?`, string(foxauth.RoleUser), userID); err != nil {
+			return fmt.Errorf("foxauth/sqlite: demote: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("foxauth/sqlite: shut out: %w", err)
 	}
 	return nil
 }

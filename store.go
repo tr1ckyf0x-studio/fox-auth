@@ -77,6 +77,11 @@ type Store interface {
 	// SyncRole sets the role without the last-admin check. It is for roles that an identity
 	// provider decides: the provider's word wins, even if it leaves no admin.
 	SyncRole(ctx context.Context, userID string, role Role) error
+	// ShutOut ends all the user's sessions and, if demote, makes the role user, in one transaction. It
+	// is for a person whom the identity provider no longer lets in. Like SyncRole it has no
+	// last-admin check: the provider's word wins, even if it leaves no admin. An account that is
+	// gone is no error, as there is nothing left to end.
+	ShutOut(ctx context.Context, userID string, demote bool) error
 
 	// CreateToken stores a one-time secret of the given kind under its SHA-256. A non-empty userID
 	// first removes that user's older tokens of the same kind, so only the newest link works;
