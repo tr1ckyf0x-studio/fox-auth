@@ -107,8 +107,8 @@ func scanUser(row scanner) (foxauth.User, error) {
 	return r.user(), nil
 }
 
-func (s *Store) userWhere(ctx context.Context, where string, arg any) (foxauth.User, error) {
-	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM auth_users WHERE `+where, arg))
+func (s *Store) userWhere(ctx context.Context, where string, args ...any) (foxauth.User, error) {
+	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM auth_users WHERE `+where, args...))
 	if err != nil && !errors.Is(err, foxauth.ErrNotFound) {
 		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: find user: %w", err)
 	}
@@ -159,6 +159,11 @@ func insertUser(ctx context.Context, q *sql.Tx, n foxauth.NewUser) (foxauth.User
 		}
 		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: insert user: %w", err)
 	}
+	if n.Issuer != "" {
+		if err := insertIdentity(ctx, q, n); err != nil {
+			return foxauth.User{}, err
+		}
+	}
 
 	u := n.User
 	u.HasPassword = n.PasswordHash != ""
@@ -166,9 +171,12 @@ func insertUser(ctx context.Context, q *sql.Tx, n foxauth.NewUser) (foxauth.User
 	return u, nil
 }
 
-// whichTaken says which of the new user's username and email another account already holds
-// (the username first), or nil when neither.
+// whichTaken says which of the new user's identity, username and email another account already
+// holds (the first of them in this order), or nil when none.
 func whichTaken(ctx context.Context, q queryer, n foxauth.NewUser) error {
+	if identityTaken(ctx, q, n) {
+		return foxauth.ErrIdentityTaken
+	}
 	for _, c := range []struct {
 		column, value string
 		err           error
@@ -287,7 +295,7 @@ func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 // writer, whatever transaction mode the service's DSN uses.
 const lastAdminGuard = `(role = 'admin' AND (SELECT COUNT(*) FROM auth_users WHERE role = 'admin') <= 1)`
 
-// DeleteUser removes the sessions, passkeys and tokens itself, in the same transaction: the service's DSN
+// DeleteUser removes the sessions, passkeys, identities and tokens itself, in the same transaction: the service's DSN
 // may have foreign keys off, and then the cascade would never run. Those deletes come first, so
 // the transaction takes the write lock at once; a refused delete rolls them back.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
@@ -301,6 +309,9 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_passkeys WHERE user_id = ?`, id); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user's passkeys: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_identities WHERE user_id = ?`, id); err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user's identities: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, id); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user's tokens: %w", err)

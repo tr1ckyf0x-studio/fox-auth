@@ -32,6 +32,15 @@ func TestNewRejects(t *testing.T) {
 		{"OIDC without ClientID", func(c *foxauth.Config) {
 			c.OIDC = &foxauth.OIDCConfig{Issuer: "https://idp.example.com"}
 		}, "OIDC.ClientID"},
+		{"OIDC over plain http", func(c *foxauth.Config) {
+			c.OIDC = &foxauth.OIDCConfig{Issuer: "http://idp.example.com", ClientID: "id"}
+		}, "OIDC.Issuer"},
+		{"OIDC without a scheme", func(c *foxauth.Config) {
+			c.OIDC = &foxauth.OIDCConfig{Issuer: "idp.example.com", ClientID: "id"}
+		}, "OIDC.Issuer"},
+		{"OIDC without a host", func(c *foxauth.Config) {
+			c.OIDC = &foxauth.OIDCConfig{Issuer: "https:///app", ClientID: "id"}
+		}, "OIDC.Issuer"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,6 +61,20 @@ func TestNewAcceptsLocalhostOverHTTP(t *testing.T) {
 	_, err := foxauth.New(t.Context(), foxauth.Config{PublicURL: "http://localhost:8080/"}, stubStore{})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The issuer is compared with what the provider says, so it must stay exactly as it was given.
+func TestNewAcceptsIssuers(t *testing.T) {
+	for _, issuer := range []string{"https://idp.example.com/application/o/app/", "http://localhost:9000"} {
+		a, err := foxauth.New(t.Context(), foxauth.Config{
+			PublicURL: "https://example.com", OIDC: &foxauth.OIDCConfig{Issuer: issuer, ClientID: "id"},
+		}, stubStore{})
+		if err != nil {
+			t.Errorf("%s: %v", issuer, err)
+		} else if got := a.Config().OIDC.Issuer; got != issuer {
+			t.Errorf("%s became %s", issuer, got)
+		}
 	}
 }
 

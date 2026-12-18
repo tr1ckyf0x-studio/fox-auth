@@ -74,4 +74,14 @@ var migrations = []string{
 		last_used     INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX auth_passkeys_user ON auth_passkeys (user_id);`,
+	// 6: identities at an OIDC provider.
+	// The issuer and the subject together are the person. Nothing else the provider says (name,
+	// address) ever finds an account.
+	`CREATE TABLE auth_identities (
+		issuer  TEXT NOT NULL,
+		subject TEXT NOT NULL,
+		user_id TEXT NOT NULL REFERENCES auth_users (id) ON DELETE CASCADE,
+		PRIMARY KEY (issuer, subject)
+	);
+	CREATE INDEX auth_identities_user ON auth_identities (user_id);`,
 }

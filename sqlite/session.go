@@ -21,13 +21,19 @@ func (s *Store) CreateSession(ctx context.Context, userID string, sess foxauth.S
 	return nil
 }
 
-// CreatePasswordSession checks the hash in the INSERT itself, so no reset can fall between the
-// check and the insert.
 func (s *Store) CreatePasswordSession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passwordHash string) error {
+	return s.insertSessionWhile(ctx, userID, sess, tokenHash,
+		`SELECT 1 FROM auth_users WHERE id = ? AND password_hash = ?`, userID, passwordHash)
+}
+
+// insertSessionWhile stores the session only while the query proof finds a row: what was checked at
+// the sign-in must still be there. It sits in the INSERT itself, so nothing can fall between the
+// check and the insert. Otherwise the error is ErrNotFound.
+func (s *Store) insertSessionWhile(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, proof string, proofArgs ...any) error {
+	args := []any{sess.ID, userID, tokenHash, sess.UserAgent, sess.CreatedAt.Unix(), sess.LastSeen.Unix(), sess.ExpiresAt.Unix()}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO auth_sessions (id, user_id, token_hash, user_agent, created_at, last_seen, expires_at)
-		 SELECT ?, id, ?, ?, ?, ?, ? FROM auth_users WHERE id = ? AND password_hash = ?`,
-		sess.ID, tokenHash, sess.UserAgent, sess.CreatedAt.Unix(), sess.LastSeen.Unix(), sess.ExpiresAt.Unix(), userID, passwordHash)
+		 SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (`+proof+`)`, append(args, proofArgs...)...)
 	if err != nil {
 		return fmt.Errorf("foxauth/sqlite: insert session: %w", err)
 	}

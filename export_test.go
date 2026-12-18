@@ -97,3 +97,6 @@ func RouteSMTP(m Mailer, addr string, roots *x509.CertPool) {
 		return new(net.Dialer).DialContext(ctx, network, addr)
 	}
 }
+
+// OIDCTimeout is the limit of one request to the provider.
+func (a *Auth) OIDCTimeout() time.Duration { return a.oidc.http.Timeout }

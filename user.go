@@ -34,7 +34,8 @@ const (
 	RoleAdmin Role = "admin"
 )
 
-// User is an account. Username or email may be empty, depending on Config.Identifier.
+// User is an account. Username or email may be empty, depending on Config.Identifier; an account
+// that signs in through an OIDC provider may have neither.
 // Accounts are never matched or merged by either of them.
 type User struct {
 	ID, Username, Email, DisplayName string
@@ -44,10 +45,15 @@ type User struct {
 }
 
 // NewUser is a user to be stored. An empty PasswordHash means the account has no password
-// (it signs in by passkey or OIDC).
+// (it signs in through an OIDC provider).
 type NewUser struct {
 	User
 	PasswordHash string
+	// Issuer and Subject name the person at an OIDC provider. Both empty: no such identity.
+	Issuer, Subject string
+	// FixedRole keeps User.Role even when the account is made with an invite: the provider has
+	// decided the role then, and its word counts for more than the invite's.
+	FixedRole bool
 }
 
 var (

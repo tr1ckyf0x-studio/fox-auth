@@ -11,9 +11,11 @@ const (
 	tokenReset   = "reset"   // password reset link
 	tokenConfirm = "confirm" // email confirmation
 
-	// State of a passkey ceremony under way, see ceremony.
+	// State of a ceremony under way, see saveCeremony. Each has its own kind, so that what was
+	// begun as one can never be finished as another.
 	tokenPasskeyRegister = "passkey_register"
 	tokenPasskeyLogin    = "passkey_login"
+	tokenOIDC            = "oidc"
 )
 
 // Ids are 16 random bytes and secrets 32, both base64url without padding.

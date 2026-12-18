@@ -148,7 +148,9 @@ func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []by
 				return foxauth.User{}, foxauth.ErrUsed
 			}
 		}
-		n.Role = foxauth.Role(role)
+		if !n.FixedRole {
+			n.Role = foxauth.Role(role)
+		}
 		if raw != "" {
 			data = json.RawMessage(raw)
 		}

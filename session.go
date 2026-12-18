@@ -192,6 +192,15 @@ func (a *Auth) startPasskeySession(w http.ResponseWriter, r *http.Request, userI
 	})
 }
 
+// startOIDCSession signs userID in after the provider has vouched for the person. The session
+// exists only if the account still has that identity: one deleted in between must not leave a live
+// session. Otherwise the error is ErrNotFound.
+func (a *Auth) startOIDCSession(w http.ResponseWriter, r *http.Request, userID, issuer, subject string) error {
+	return a.openSession(w, r, func(s Session, tokenHash []byte) error {
+		return a.store.CreateIdentitySession(r.Context(), userID, s, tokenHash, issuer, subject)
+	})
+}
+
 // openSession makes the session and its token, stores it with create and sets the cookie.
 func (a *Auth) openSession(w http.ResponseWriter, r *http.Request, create func(Session, []byte) error) error {
 	now := a.cfg.Now()

@@ -10,6 +10,7 @@ const (
 	maxAccountAttempts = 10
 	maxAddressAttempts = 30
 	maxPasskeyBegins   = 60 // per address, see byPasskeyBegin
+	maxOIDCStarts      = 60 // per address, see byOIDCStart
 	attemptWindow      = 15 * time.Minute
 
 	// maxLimiterKeys bounds memory against an attacker who invents a new key for every request.

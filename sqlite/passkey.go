@@ -104,18 +104,7 @@ func (s *Store) DeletePasskey(ctx context.Context, userID, id string) error {
 	return nil
 }
 
-// CreatePasskeySession looks for the passkey in the INSERT itself, as CreatePasswordSession does
-// for the password hash.
 func (s *Store) CreatePasskeySession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passkeyID string) error {
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_sessions (id, user_id, token_hash, user_agent, created_at, last_seen, expires_at)
-		 SELECT ?, user_id, ?, ?, ?, ?, ? FROM auth_passkeys WHERE user_id = ? AND id = ?`,
-		sess.ID, tokenHash, sess.UserAgent, sess.CreatedAt.Unix(), sess.LastSeen.Unix(), sess.ExpiresAt.Unix(), userID, passkeyID)
-	if err != nil {
-		return fmt.Errorf("foxauth/sqlite: insert session: %w", err)
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return foxauth.ErrNotFound
-	}
-	return nil
+	return s.insertSessionWhile(ctx, userID, sess, tokenHash,
+		`SELECT 1 FROM auth_passkeys WHERE user_id = ? AND id = ?`, userID, passkeyID)
 }

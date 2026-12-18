@@ -26,6 +26,9 @@ var (
 	// ErrUsernameTaken and ErrEmailTaken say which value it was; both are also ErrTaken.
 	ErrUsernameTaken error = takenError{"foxauth: username is already taken"}
 	ErrEmailTaken    error = takenError{"foxauth: email is already taken"}
+	// ErrIdentityTaken means the person at the OIDC provider has an account already. It is reported
+	// before the other two, which the same person's second registration would run into as well.
+	ErrIdentityTaken error = takenError{"foxauth: identity already has an account"}
 )
 
 type takenError struct{ msg string }
@@ -46,6 +49,9 @@ type Store interface {
 	UserByID(ctx context.Context, id string) (User, error)
 	UserByUsername(ctx context.Context, username string) (User, error)
 	UserByEmail(ctx context.Context, email string) (User, error)
+	// UserByIdentity finds the account of a person at an OIDC provider, by the exact issuer and
+	// subject. CreateUser and Register store them with the account.
+	UserByIdentity(ctx context.Context, issuer, subject string) (User, error)
 	// PasswordHash is empty for an account without a password.
 	PasswordHash(ctx context.Context, userID string) (string, error)
 	// ChangePassword replaces the hash, ends the user's sessions except keepSessionID and removes
@@ -62,7 +68,7 @@ type Store interface {
 	// changed meanwhile is not undone. ErrNotFound means the hash is no longer old (or no such user).
 	ReplacePasswordHash(ctx context.Context, userID, old, new string) error
 	Users(ctx context.Context) ([]User, error)
-	// DeleteUser also removes the user's sessions, passkeys and tokens. The last admin is ErrLastAdmin.
+	// DeleteUser also removes the user's sessions, passkeys, identities and tokens. The last admin is ErrLastAdmin.
 	DeleteUser(ctx context.Context, id string) error
 	CountAdmins(ctx context.Context) (int, error)
 	// SetRole refuses to demote the last admin (ErrLastAdmin). The check and the change are one
@@ -114,6 +120,10 @@ type Store interface {
 	// while the user still has the passkey with the id passkeyID, decided in the statement that
 	// inserts it. Otherwise (the passkey or the account was deleted meanwhile) it is ErrNotFound.
 	CreatePasskeySession(ctx context.Context, userID string, s Session, tokenHash []byte, passkeyID string) error
+	// CreateIdentitySession is CreateSession for a sign-in through an OIDC provider: it stores the
+	// session only while the user still has that identity, decided in the statement that inserts
+	// it. Otherwise (the account was deleted meanwhile) it is ErrNotFound.
+	CreateIdentitySession(ctx context.Context, userID string, s Session, tokenHash []byte, issuer, subject string) error
 	// SessionUser returns the session and its user, whether or not the session has expired:
 	// that is for the caller to decide.
 	SessionUser(ctx context.Context, tokenHash []byte) (Session, User, error)
@@ -150,9 +160,9 @@ type Store interface {
 	// setup links cannot be revoked by id.
 	RevokeInvite(ctx context.Context, id string) error
 	// Register creates the user, and with inviteHash spends that invite, in one transaction. The
-	// invite decides the role (u.Role is ignored then) and u.CreatedAt is the time of use.
+	// invite decides the role (u.Role is ignored then, unless u.FixedRole) and u.CreatedAt is the time of use.
 	// ErrUsed means the invite could not be spent (used, expired, unknown, or a setup link
-	// after an admin exists); ErrUsernameTaken and ErrEmailTaken leave the invite unspent.
+	// after an admin exists); ErrUsernameTaken, ErrEmailTaken and ErrIdentityTaken leave the invite unspent.
 	// A nil inviteHash registers without one.
 	Register(ctx context.Context, u NewUser, inviteHash []byte) (User, error)
 }

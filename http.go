@@ -58,6 +58,7 @@ func (a *Auth) registerRoutes() {
 	a.registerInviteRoutes()
 	a.registerAccountRoutes()
 	a.registerPasskeyRoutes()
+	a.registerOIDCRoutes()
 	a.registerEmailRoutes()
 	a.registerAdminRoutes()
 }
@@ -117,11 +118,15 @@ func writeError(w http.ResponseWriter, status int, code string) {
 // fail answers 500 and logs the cause. The cause never reaches the client, and callers
 // must keep passwords and hashes out of it.
 func (a *Auth) fail(w http.ResponseWriter, r *http.Request, what string, err error) {
+	a.logFault(r, what, err)
+	writeError(w, http.StatusInternalServerError, "internal")
+}
+
+func (a *Auth) logFault(r *http.Request, what string, err error) {
 	// A client that went away is not the server's problem and not worth a log line.
 	if r.Context().Err() == nil {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: "+what, "error", err)
 	}
-	writeError(w, http.StatusInternalServerError, "internal")
 }
 
 // readJSON decodes the body into dst. It refuses unknown fields, more than one value and
@@ -244,9 +249,7 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Signing in again replaces the session this browser had instead of leaving it to expire.
-	if err := a.endCurrentSession(r); err != nil {
-		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
-	}
+	a.endOldSession(r)
 	// A right password was no guess: it must not eat the address's allowance (a shared office
 	// address signs many people in) and it clears the account's count.
 	a.byAccount.reset(accountKey)
@@ -283,6 +286,14 @@ func (a *Auth) endCurrentSession(r *http.Request) error {
 		return err
 	}
 	return nil
+}
+
+// endOldSession is endCurrentSession after a new session has begun. The person is signed in
+// already, so a failure is only logged, and the old session is left to expire.
+func (a *Auth) endOldSession(r *http.Request) {
+	if err := a.endCurrentSession(r); err != nil {
+		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
+	}
 }
 
 // accountKey is the login in the shape the account would be stored in. A login that cannot be

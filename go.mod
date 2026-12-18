@@ -3,9 +3,12 @@ module github.com/tr1ckyf0x-studio/fox-auth
 go 1.27
 
 require (
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/descope/virtualwebauthn v1.0.5
+	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/go-webauthn/webauthn v0.18.2
 	golang.org/x/crypto v0.62.0
+	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0
 )

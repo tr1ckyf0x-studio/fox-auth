@@ -18,9 +18,6 @@ import (
 // MaxPasskeys is how many passkeys one account may have.
 const MaxPasskeys = 20
 
-// ceremonyTTL is how long a person has to answer their browser's passkey dialog.
-const ceremonyTTL = 10 * time.Minute
-
 const defaultPasskeyName = "Passkey"
 
 // Passkey is a way to sign in without a password. ID is the library's own: the id the
@@ -118,51 +115,17 @@ func (a *Auth) withPasskeys(ctx context.Context, user User) (passkeyOwner, error
 	return owner, nil
 }
 
-// ceremony is what the service remembers between the begin and the finish of a registration or a
-// sign-in. It is the data of a one-time token whose secret the browser holds in a cookie.
-type ceremony struct {
+// passkeyCeremony is what the service remembers between the begin and the finish of a
+// registration or a sign-in, see saveCeremony.
+type passkeyCeremony struct {
 	Session webauthn.SessionData `json:"session"`
 	// PasswordHash is the hash that was verified when a registration began.
 	PasswordHash string `json:"password_hash,omitempty"`
 }
 
-// passkeyCookieName is the session cookie's name with a suffix, so the same rules apply to both.
-func (a *Auth) passkeyCookieName() string { return a.cookieName() + "-passkey" }
-
-func (a *Auth) saveCeremony(w http.ResponseWriter, r *http.Request, kind, userID string, c ceremony) error {
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	secret := newSecret()
-	if err := a.store.CreateToken(r.Context(), kind, hashSecret(secret), userID, data, a.cfg.Now().Add(ceremonyTTL)); err != nil {
-		return err
-	}
-	a.setCookie(w, a.passkeyCookieName(), secret, int(ceremonyTTL/time.Second))
-	return nil
-}
-
-// takeCeremony spends the ceremony this browser has begun, whatever becomes of it afterwards: a
-// challenge that could be answered twice would let a recorded answer be used again. ErrUsed
-// means there is none, or no longer. userID is empty for a sign-in.
-func (a *Auth) takeCeremony(w http.ResponseWriter, r *http.Request, kind string) (c ceremony, userID string, err error) {
-	cookie, err := r.Cookie(a.passkeyCookieName())
-	if err != nil {
-		return ceremony{}, "", ErrUsed
-	}
-	a.setCookie(w, a.passkeyCookieName(), "", -1)
-	userID, data, err := a.store.TakeToken(r.Context(), kind, hashSecret(cookie.Value), a.cfg.Now())
-	if err != nil {
-		return ceremony{}, "", err
-	}
-	if err := json.Unmarshal(data, &c); err != nil {
-		return ceremony{}, "", fmt.Errorf("foxauth: read passkey ceremony: %w", err)
-	}
-	return c, userID, nil
-}
-
-// logRefusal keeps the library's reason for the operator. Its Error is a short description; the
-// details with data from the answer (DevInfo) are left out on purpose.
+// logRefusal keeps the reason of a refused sign-in or registration for the operator. The Error of
+// the passkey library is a short description; the details with data from the answer (DevInfo) are
+// left out on purpose.
 func (a *Auth) logRefusal(ctx context.Context, what string, err error) {
 	a.cfg.Logger.DebugContext(ctx, "foxauth: "+what+" refused", "error", err.Error())
 }
@@ -195,7 +158,7 @@ func (a *Auth) handleBeginPasskey(w http.ResponseWriter, r *http.Request) {
 	options, session, err := a.webauthn.BeginRegistration(owner,
 		webauthn.WithExclusions(webauthn.Credentials(owner.credentials).CredentialDescriptors()))
 	if err == nil {
-		err = a.saveCeremony(w, r, tokenPasskeyRegister, user.ID, ceremony{Session: *session, PasswordHash: hash})
+		err = a.saveCeremony(w, r, a.passkeyCookieName(), tokenPasskeyRegister, user.ID, passkeyCeremony{Session: *session, PasswordHash: hash})
 	}
 	if err != nil {
 		a.fail(w, r, "begin passkey registration", err)
@@ -206,7 +169,8 @@ func (a *Auth) handleBeginPasskey(w http.ResponseWriter, r *http.Request) {
 
 func (a *Auth) handleFinishPasskey(w http.ResponseWriter, r *http.Request) {
 	user, _ := UserFrom(r.Context())
-	c, userID, err := a.takeCeremony(w, r, tokenPasskeyRegister)
+	var c passkeyCeremony
+	userID, err := a.takeCeremony(w, r, a.passkeyCookieName(), tokenPasskeyRegister, &c)
 	if err != nil && !errors.Is(err, ErrUsed) {
 		a.fail(w, r, "take passkey ceremony", err)
 		return
@@ -283,7 +247,7 @@ func (a *Auth) handleBeginPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	a.sweepExpired(r.Context(), a.cfg.Now())
 	options, session, err := a.webauthn.BeginDiscoverableLogin()
 	if err == nil {
-		err = a.saveCeremony(w, r, tokenPasskeyLogin, "", ceremony{Session: *session})
+		err = a.saveCeremony(w, r, a.passkeyCookieName(), tokenPasskeyLogin, "", passkeyCeremony{Session: *session})
 	}
 	if err != nil {
 		a.fail(w, r, "begin passkey sign-in", err)
@@ -304,7 +268,8 @@ func (a *Auth) handleFinishPasskeyLogin(w http.ResponseWriter, r *http.Request) 
 		a.fail(w, r, what, err)
 	}
 
-	c, _, err := a.takeCeremony(w, r, tokenPasskeyLogin)
+	var c passkeyCeremony
+	_, err := a.takeCeremony(w, r, a.passkeyCookieName(), tokenPasskeyLogin, &c)
 	switch {
 	case errors.Is(err, ErrUsed):
 		writeError(w, http.StatusBadRequest, "ceremony_expired")
@@ -338,9 +303,7 @@ func (a *Auth) handleFinishPasskeyLogin(w http.ResponseWriter, r *http.Request) 
 		fail("start session", err)
 		return
 	}
-	if err := a.endCurrentSession(r); err != nil {
-		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
-	}
+	a.endOldSession(r)
 	// The person is signed in whatever happens here. ErrNotFound is a passkey deleted just now.
 	if err := a.savePasskeyUse(r.Context(), passkeyID, credential); err != nil && !errors.Is(err, ErrNotFound) {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: update passkey", "passkey", passkeyID, "error", err)

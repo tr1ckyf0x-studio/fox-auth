@@ -43,11 +43,20 @@ type Config struct {
 // already registered leads there.
 type Links struct{ Invite, Setup, Reset, Confirm, AfterLogin, Login string }
 
-// OIDCConfig is one external identity provider.
+// OIDCConfig is one external OpenID Connect provider, such as Authentik, Keycloak or Google. The
+// redirect URL to register there is PublicURL + "/api/auth/oidc/callback".
 type OIDCConfig struct {
-	Name, Issuer, ClientID, ClientSecret   string
-	Scopes                                 []string // default: openid profile email
-	GroupsClaim, RequiredGroup, AdminGroup string   // GroupsClaim defaults to "groups"
+	Name                   string // for the button on the sign-in page
+	Issuer                 string // exactly as the provider writes it, a trailing slash included
+	ClientID, ClientSecret string
+	Scopes                 []string // default: openid profile email; "openid" must be among them
+	GroupsClaim            string   // the claim with a person's groups, "groups" by default
+	// RequiredGroup lets in only its members, whatever Registration says. It is checked at every
+	// sign-in, not during a session. Empty: Registration decides who gets an account.
+	RequiredGroup string
+	// AdminGroup makes its members admins and everybody else users, at every sign-in. Empty: the
+	// provider has no say in roles.
+	AdminGroup string
 }
 
 // Message is one letter, in plain text.
@@ -66,6 +75,8 @@ type Auth struct {
 	csrf  *http.CrossOriginProtection
 	// webauthn checks passkeys, see passkey.go.
 	webauthn *webauthn.WebAuthn
+	// oidc talks to the provider, see oidc.go. It is nil without Config.OIDC.
+	oidc *oidcClient
 
 	sweepMu   sync.Mutex
 	lastSweep time.Time // when expired sessions were last deleted
@@ -87,6 +98,8 @@ type Auth struct {
 	// byPasskeyBegin limits how many passkey sign-ins an address may begin: each stores a ceremony.
 	// It is apart from byAddress, because a sign-in page may begin one each time it is opened.
 	byPasskeyBegin *limiter
+	// byOIDCStart does the same for sign-ins through the provider.
+	byOIDCStart *limiter
 	// byMail and byResetMail limit the letters to one email address; password resets have their own
 	// budget. A request counts even if it sends nothing, because the count must not show whether
 	// the address has an account. So a stranger can use up either budget for an hour, but not
@@ -138,6 +151,10 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byResetMail:    newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
 		byEmailChange:  newLimiter(cfg.Now, maxEmailChanges, attemptWindow),
 		byPasskeyBegin: newLimiter(cfg.Now, maxPasskeyBegins, attemptWindow),
+		byOIDCStart:    newLimiter(cfg.Now, maxOIDCStarts, attemptWindow),
+	}
+	if cfg.OIDC != nil {
+		a.oidc = newOIDCClient(cfg)
 	}
 	a.useArgon(currentArgon())
 	a.registerRoutes()
@@ -188,6 +205,10 @@ func (c *Config) normalize() error {
 	if o := c.OIDC; o != nil {
 		if o.Issuer == "" {
 			return errors.New("foxauth: OIDC.Issuer is empty")
+		}
+		// Whoever could change the provider's answers on the way could sign in as anybody.
+		if u, err := url.Parse(o.Issuer); err != nil || u.Hostname() == "" || !httpsOrLocalhost(u) {
+			return fmt.Errorf("foxauth: OIDC.Issuer %q must be an https URL (http is allowed only for localhost)", o.Issuer)
 		}
 		if o.ClientID == "" {
 			return errors.New("foxauth: OIDC.ClientID is empty")
@@ -240,10 +261,7 @@ func cleanPublicURL(raw string) (string, error) {
 	if u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("foxauth: PublicURL %q has no host", raw)
 	}
-	switch {
-	case u.Scheme == "https":
-	case u.Scheme == "http" && u.Hostname() == "localhost":
-	default:
+	if !httpsOrLocalhost(u) {
 		return "", fmt.Errorf("foxauth: PublicURL %q must be https (http is allowed only for localhost)", raw)
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
@@ -252,6 +270,10 @@ func cleanPublicURL(raw string) (string, error) {
 	// url.Parse lower-cases the scheme; the host is lower-cased here, so the comparisons that
 	// look at the scheme (secure cookies) and the origin checks see one spelling.
 	return u.Scheme + "://" + strings.ToLower(u.Host), nil
+}
+
+func httpsOrLocalhost(u *url.URL) bool {
+	return u.Scheme == "https" || u.Scheme == "http" && u.Hostname() == "localhost"
 }
 
 func defaultDuration(d *time.Duration, def time.Duration) {

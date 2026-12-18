@@ -113,9 +113,7 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 		fail("start session after registration", err)
 		return
 	}
-	if err := a.endCurrentSession(r); err != nil {
-		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
-	}
+	a.endOldSession(r)
 	if toConfirm != "" {
 		// The account exists whatever happens here, and the person can ask for the letter again.
 		if err := a.askToConfirm(r.Context(), user.ID, hash, toConfirm); err != nil {
