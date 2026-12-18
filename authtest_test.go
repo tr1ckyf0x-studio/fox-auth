@@ -234,7 +234,15 @@ type countingStore struct {
 	foxauth.Store
 	touches, expiredSweeps atomic.Int32
 	failSessionUser        atomic.Bool
-	beforeRegister         func() // if set, runs just before Register, for what may happen in between
+	// If set, these run just before the call they name, for what may happen in between.
+	beforeRegister, beforePasskeySession func()
+}
+
+func (s *countingStore) CreatePasskeySession(ctx context.Context, userID string, sess foxauth.Session, tokenHash []byte, passkeyID string) error {
+	if s.beforePasskeySession != nil {
+		s.beforePasskeySession()
+	}
+	return s.Store.CreatePasskeySession(ctx, userID, sess, tokenHash, passkeyID)
 }
 
 func (s *countingStore) Register(ctx context.Context, u foxauth.NewUser, inviteHash []byte) (foxauth.User, error) {

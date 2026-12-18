@@ -240,6 +240,11 @@ func (s *Store) ChangePassword(ctx context.Context, userID, oldHash, newHash, ke
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind IN ('reset', 'confirm')`, userID); err != nil {
 		return fmt.Errorf("foxauth/sqlite: end outstanding links: %w", err)
 	}
+	if oldHash == "" { // a reset, see foxauth.Store
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_passkeys WHERE user_id = ?`, userID); err != nil {
+			return fmt.Errorf("foxauth/sqlite: delete passkeys: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("foxauth/sqlite: change password: %w", err)
 	}
@@ -282,7 +287,7 @@ func (s *Store) Users(ctx context.Context) ([]foxauth.User, error) {
 // writer, whatever transaction mode the service's DSN uses.
 const lastAdminGuard = `(role = 'admin' AND (SELECT COUNT(*) FROM auth_users WHERE role = 'admin') <= 1)`
 
-// DeleteUser removes the sessions and tokens itself, in the same transaction: the service's DSN
+// DeleteUser removes the sessions, passkeys and tokens itself, in the same transaction: the service's DSN
 // may have foreign keys off, and then the cascade would never run. Those deletes come first, so
 // the transaction takes the write lock at once; a refused delete rolls them back.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
@@ -293,6 +298,9 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, id); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user's sessions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_passkeys WHERE user_id = ?`, id); err != nil {
+		return fmt.Errorf("foxauth/sqlite: delete user's passkeys: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, id); err != nil {
 		return fmt.Errorf("foxauth/sqlite: delete user's tokens: %w", err)

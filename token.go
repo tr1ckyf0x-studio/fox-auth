@@ -10,7 +10,10 @@ import (
 const (
 	tokenReset   = "reset"   // password reset link
 	tokenConfirm = "confirm" // email confirmation
-	tokenFlow    = "flow"    // state of a sign-in that is under way (OIDC, passkey)
+
+	// State of a passkey ceremony under way, see ceremony.
+	tokenPasskeyRegister = "passkey_register"
+	tokenPasskeyLogin    = "passkey_login"
 )
 
 // Ids are 16 random bytes and secrets 32, both base64url without padding.

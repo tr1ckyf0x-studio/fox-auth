@@ -61,4 +61,17 @@ var migrations = []string{
 	);
 	CREATE INDEX auth_tokens_user ON auth_tokens (user_id, kind);
 	CREATE INDEX auth_tokens_expires ON auth_tokens (expires_at);`,
+	// 5: passkeys.
+	// credential is the webauthn library's JSON, which is all public data. credential_id repeats
+	// the authenticator's id from it, so that one credential can belong to one account only.
+	`CREATE TABLE auth_passkeys (
+		id            TEXT PRIMARY KEY,
+		user_id       TEXT NOT NULL REFERENCES auth_users (id) ON DELETE CASCADE,
+		credential_id BLOB NOT NULL UNIQUE,
+		credential    BLOB NOT NULL,
+		name          TEXT NOT NULL,
+		created_at    INTEGER NOT NULL,
+		last_used     INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX auth_passkeys_user ON auth_passkeys (user_id);`,
 }

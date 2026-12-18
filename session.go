@@ -64,6 +64,19 @@ func (a *Auth) cookieName() string {
 
 func (a *Auth) secureCookie() bool { return strings.HasPrefix(a.cfg.PublicURL, "https://") }
 
+// setCookie sets a cookie that scripts cannot read. maxAge is in seconds; -1 deletes the cookie.
+func (a *Auth) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   a.secureCookie(),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 // Middleware puts the signed-in user, if there is one, into the request context.
 // A missing, malformed or expired cookie is simply a visitor. It also refuses
 // cross-site requests that change something, so wrap every route with it.
@@ -170,6 +183,15 @@ func (a *Auth) startPasswordSession(w http.ResponseWriter, r *http.Request, user
 	})
 }
 
+// startPasskeySession signs userID in after a passkey check. The session exists only if the user
+// still has that passkey: one deleted in between, perhaps by a reset, must not leave a live
+// session. Otherwise the error is ErrNotFound.
+func (a *Auth) startPasskeySession(w http.ResponseWriter, r *http.Request, userID, passkeyID string) error {
+	return a.openSession(w, r, func(s Session, tokenHash []byte) error {
+		return a.store.CreatePasskeySession(r.Context(), userID, s, tokenHash, passkeyID)
+	})
+}
+
 // openSession makes the session and its token, stores it with create and sets the cookie.
 func (a *Auth) openSession(w http.ResponseWriter, r *http.Request, create func(Session, []byte) error) error {
 	now := a.cfg.Now()
@@ -186,20 +208,12 @@ func (a *Auth) openSession(w http.ResponseWriter, r *http.Request, create func(S
 	if err := create(sess, hashSecret(token)); err != nil {
 		return err
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     a.cookieName(),
-		Value:    token,
-		Path:     "/",
-		MaxAge:   int(cookieMaxAge / time.Second),
-		HttpOnly: true,
-		Secure:   a.secureCookie(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	a.setCookie(w, a.cookieName(), token, int(cookieMaxAge/time.Second))
 	return nil
 }
 
-// sweepExpired deletes expired sessions and tokens at most once an hour. It runs when someone signs in,
-// so there is no background goroutine to stop; a failure is logged and never blocks the sign-in.
+// sweepExpired deletes expired sessions and tokens at most once an hour. It runs when someone signs in
+// or begins to, so there is no background goroutine to stop; a failure is logged and never blocks the sign-in.
 func (a *Auth) sweepExpired(ctx context.Context, now time.Time) {
 	a.sweepMu.Lock()
 	due := now.Sub(a.lastSweep) >= sweepEvery

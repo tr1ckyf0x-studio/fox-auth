@@ -122,8 +122,10 @@ func TestSetRole(t *testing.T) {
 	}
 }
 
-// The service's DSN may leave foreign keys off, so the cascade cannot be relied on.
-func TestDeleteUserRemovesSessionsWithoutForeignKeys(t *testing.T) {
+// openDBWithoutForeignKeys is for a service whose DSN leaves foreign keys off, so that the cascade
+// cannot be relied on.
+func openDBWithoutForeignKeys(t *testing.T) *sql.DB {
+	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "nofk.db")+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(0)")
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +134,11 @@ func TestDeleteUserRemovesSessionsWithoutForeignKeys(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA foreign_keys"); got != 0 {
 		t.Fatalf("foreign keys are on (%d): the test would prove nothing", got)
 	}
+	return db
+}
+
+func TestDeleteUserRemovesSessionsWithoutForeignKeys(t *testing.T) {
+	db := openDBWithoutForeignKeys(t)
 	s, err := sqlite.New(t.Context(), db, sqlite.Options{})
 	if err != nil {
 		t.Fatal(err)

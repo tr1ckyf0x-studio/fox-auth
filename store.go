@@ -8,12 +8,14 @@ import (
 
 var (
 	ErrNotFound = errors.New("foxauth: not found")
-	ErrTaken    = errors.New("foxauth: already taken") // a unique value (username, email) is in use
+	ErrTaken    = errors.New("foxauth: already taken") // a unique value (username, email, credential id) is in use
 	// ErrUsed means a one-time secret cannot be spent: it was spent before, has expired or is unknown.
 	ErrUsed = errors.New("foxauth: already used")
 
 	// ErrLastAdmin means the change would leave the service without an admin.
 	ErrLastAdmin = errors.New("foxauth: that is the last admin")
+	// ErrTooManyPasskeys means the account has MaxPasskeys already.
+	ErrTooManyPasskeys = errors.New("foxauth: too many passkeys")
 	// ErrNoPassword means the account has no password, so there is nothing to reset.
 	ErrNoPassword = errors.New("foxauth: account has no password")
 
@@ -52,13 +54,15 @@ type Store interface {
 	// too: somebody who knew the old password may have asked for it. An empty keepSessionID ends every session.
 	// A non-empty oldHash makes the change conditional: it applies only while oldHash is still
 	// the stored hash, otherwise nothing changes and the answer is ErrNotFound (as it is for an
-	// unknown user). An empty oldHash is unconditional, for a reset.
+	// unknown user). An empty oldHash is unconditional, for a reset. A reset also deletes the
+	// user's passkeys: it is how a person takes back a stolen account, and whoever stole it may
+	// have added one. An ordinary change keeps them.
 	ChangePassword(ctx context.Context, userID, oldHash, newHash, keepSessionID string) error
 	// ReplacePasswordHash swaps old for new only while the user still has old, so a password
 	// changed meanwhile is not undone. ErrNotFound means the hash is no longer old (or no such user).
 	ReplacePasswordHash(ctx context.Context, userID, old, new string) error
 	Users(ctx context.Context) ([]User, error)
-	// DeleteUser also removes the user's sessions and tokens. The last admin is ErrLastAdmin.
+	// DeleteUser also removes the user's sessions, passkeys and tokens. The last admin is ErrLastAdmin.
 	DeleteUser(ctx context.Context, id string) error
 	CountAdmins(ctx context.Context) (int, error)
 	// SetRole refuses to demote the last admin (ErrLastAdmin). The check and the change are one
@@ -70,7 +74,7 @@ type Store interface {
 
 	// CreateToken stores a one-time secret of the given kind under its SHA-256. A non-empty userID
 	// first removes that user's older tokens of the same kind, so only the newest link works;
-	// an empty userID (kind flow) removes nothing.
+	// an empty userID (for something that belongs to nobody yet) removes nothing.
 	CreateToken(ctx context.Context, kind string, hash []byte, userID string, data []byte, expires time.Time) error
 	// TakeToken spends a token. It is one DELETE ... RETURNING, so two simultaneous uses cannot
 	// both win. A token that is unknown, spent or expired at now is ErrUsed.
@@ -106,6 +110,10 @@ type Store interface {
 	// in the statement that inserts it. Otherwise (the password was changed or reset meanwhile, or
 	// the user is gone) it is ErrNotFound and no session exists.
 	CreatePasswordSession(ctx context.Context, userID string, s Session, tokenHash []byte, passwordHash string) error
+	// CreatePasskeySession is CreateSession for a sign-in by passkey: it stores the session only
+	// while the user still has the passkey with the id passkeyID, decided in the statement that
+	// inserts it. Otherwise (the passkey or the account was deleted meanwhile) it is ErrNotFound.
+	CreatePasskeySession(ctx context.Context, userID string, s Session, tokenHash []byte, passkeyID string) error
 	// SessionUser returns the session and its user, whether or not the session has expired:
 	// that is for the caller to decide.
 	SessionUser(ctx context.Context, tokenHash []byte) (Session, User, error)
@@ -116,6 +124,20 @@ type Store interface {
 	DeleteSession(ctx context.Context, userID, id string) error
 	DeleteSessionsExcept(ctx context.Context, userID, keepID string) error
 	DeleteExpired(ctx context.Context, now time.Time) error
+
+	// AddPasskey stores a passkey for userID. It applies only while passwordHash, the hash that was
+	// verified, is still the stored one (otherwise ErrNotFound) and the user has fewer than
+	// MaxPasskeys (otherwise ErrTooManyPasskeys), both decided in the statement that inserts it.
+	// A credential id that any account has already is ErrTaken.
+	AddPasskey(ctx context.Context, userID, passwordHash string, p StoredPasskey) error
+	// Passkeys lists a user's passkeys, oldest first.
+	Passkeys(ctx context.Context, userID string) ([]Passkey, error)
+	// PasskeyCredentials is Passkeys with the credentials, for a ceremony.
+	PasskeyCredentials(ctx context.Context, userID string) ([]StoredPasskey, error)
+	// UpdatePasskey stores what a sign-in changed in the credential, and when it happened.
+	UpdatePasskey(ctx context.Context, id string, credential []byte, lastUsed time.Time) error
+	// DeletePasskey deletes one passkey of userID; another user's id is ErrNotFound.
+	DeletePasskey(ctx context.Context, userID, id string) error
 
 	// CreateInvite stores inv under the SHA-256 of its token. A setup invite (inv.Setup) first
 	// deletes the unused setup invites before it, so only the newest link works.

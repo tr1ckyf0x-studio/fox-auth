@@ -22,6 +22,7 @@ func TestNewRejects(t *testing.T) {
 		{"empty PublicURL", func(c *foxauth.Config) { c.PublicURL = "" }, "PublicURL"},
 		{"plain http", func(c *foxauth.Config) { c.PublicURL = "http://example.com" }, "PublicURL"},
 		{"path in PublicURL", func(c *foxauth.Config) { c.PublicURL = "https://example.com/app" }, "PublicURL"},
+		{"address no passkey can be bound to", func(c *foxauth.Config) { c.PublicURL = "https://192.0.2.1" }, "PublicURL"},
 		{"unknown Identifier", func(c *foxauth.Config) { c.Identifier = "phone" }, "Identifier"},
 		{"unknown Registration", func(c *foxauth.Config) { c.Registration = "friends" }, "Registration"},
 		{"email and open without Mailer", func(c *foxauth.Config) {

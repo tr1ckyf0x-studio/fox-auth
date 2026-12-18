@@ -194,7 +194,7 @@ func TestNewTokenReplacesTheUsersOlderOfTheSameKind(t *testing.T) {
 	exp := t0.Add(time.Hour)
 	for _, c := range []struct{ kind, hash, user string }{
 		{"reset", "old", "u1"}, {"confirm", "confirm", "u1"}, {"reset", "other-user", "u2"},
-		{"flow", "f1", ""}, {"flow", "f2", ""},
+		{"passkey_login", "f1", ""}, {"passkey_login", "f2", ""},
 	} {
 		if err := s.CreateToken(ctx, c.kind, []byte(c.hash), c.user, nil, exp); err != nil {
 			t.Fatal(err)
@@ -208,7 +208,7 @@ func TestNewTokenReplacesTheUsersOlderOfTheSameKind(t *testing.T) {
 		alive      bool
 	}{
 		{"reset", "old", false}, {"reset", "new", true}, {"confirm", "confirm", true},
-		{"reset", "other-user", true}, {"flow", "f1", true}, {"flow", "f2", true},
+		{"reset", "other-user", true}, {"passkey_login", "f1", true}, {"passkey_login", "f2", true},
 	} {
 		_, _, err := s.TakeToken(ctx, c.kind, []byte(c.hash), t0)
 		if (err == nil) != c.alive {
@@ -404,11 +404,11 @@ func TestDeleteUserRemovesItsTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.CreateToken(ctx, "reset", []byte("a"), "u1", nil, t0.Add(time.Hour))
-	_ = s.CreateToken(ctx, "flow", []byte("b"), "", nil, t0.Add(time.Hour))
+	_ = s.CreateToken(ctx, "passkey_login", []byte("b"), "", nil, t0.Add(time.Hour))
 	if err := s.DeleteUser(ctx, "u1"); err != nil {
 		t.Fatal(err)
 	}
 	if n := queryInt(t, db, "SELECT COUNT(*) FROM auth_tokens"); n != 1 {
-		t.Fatalf("%d tokens left, want only the flow one", n)
+		t.Fatalf("%d tokens left, want only the one without a user", n)
 	}
 }

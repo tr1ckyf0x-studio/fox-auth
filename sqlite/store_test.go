@@ -77,8 +77,8 @@ func TestMigrationsLeaveUserVersionAlone(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA user_version"); got != 7 {
 		t.Fatalf("user_version = %d, want 7", got)
 	}
-	if got := queryInt(t, db, "SELECT MAX(version) FROM auth_schema"); got != 4 {
-		t.Fatalf("auth_schema version = %d, want 4", got)
+	if got := queryInt(t, db, "SELECT MAX(version) FROM auth_schema"); got != 5 {
+		t.Fatalf("auth_schema version = %d, want 5", got)
 	}
 }
 

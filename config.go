@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
 )
 
 // Config describes one service's sign-in. Only PublicURL is required.
@@ -62,6 +64,8 @@ type Auth struct {
 	cfg   Config
 	store Store
 	csrf  *http.CrossOriginProtection
+	// webauthn checks passkeys, see passkey.go.
+	webauthn *webauthn.WebAuthn
 
 	sweepMu   sync.Mutex
 	lastSweep time.Time // when expired sessions were last deleted
@@ -110,10 +114,15 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 	if err := csrf.AddTrustedOrigin(cfg.PublicURL); err != nil {
 		return nil, fmt.Errorf("foxauth: PublicURL as a trusted origin: %w", err)
 	}
+	passkeys, err := newWebAuthn(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("foxauth: PublicURL as the address of passkeys: %w", err)
+	}
 	a := &Auth{
 		cfg:       cfg,
 		store:     store,
 		csrf:      csrf,
+		webauthn:  passkeys,
 		mux:       http.NewServeMux(),
 		byAccount: newLimiter(cfg.Now, maxAccountAttempts, attemptWindow),
 		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),

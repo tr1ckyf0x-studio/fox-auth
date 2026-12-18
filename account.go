@@ -164,6 +164,7 @@ func (a *Auth) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 // ResetLink makes a link with which the person can choose a new password, valid for
 // Config.ResetTTL. It is shown to whoever asks (an admin, or the service after a request by
 // email) and carries the secret in the fragment. A newer link replaces the older one.
+// Using it also signs the account out everywhere and removes its passkeys.
 // An account without a password gets ErrNoPassword: it signs in somewhere else, and a reset
 // here would be a way around that provider's second factor.
 func (a *Auth) ResetLink(ctx context.Context, userID string) (string, error) {
@@ -217,7 +218,8 @@ func (a *Auth) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	a.byReset.giveBack(key) // a good token was no guess
 
-	// An empty keepSessionID: whoever had the old password is signed out everywhere.
+	// An empty keepSessionID: whoever had the old password is signed out everywhere. An empty
+	// oldHash makes it a reset, which removes the passkeys too.
 	switch err := a.store.ChangePassword(r.Context(), userID, "", hash, ""); {
 	case errors.Is(err, ErrNotFound): // deleted since the link was made
 		writeError(w, http.StatusNotFound, "link_invalid")

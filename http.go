@@ -57,6 +57,7 @@ func (a *Auth) registerRoutes() {
 	a.registerRegistrationRoutes()
 	a.registerInviteRoutes()
 	a.registerAccountRoutes()
+	a.registerPasskeyRoutes()
 	a.registerEmailRoutes()
 	a.registerAdminRoutes()
 }
@@ -356,13 +357,4 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	noContent(w)
 }
 
-func (a *Auth) clearCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     a.cookieName(),
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   a.secureCookie(),
-		SameSite: http.SameSiteLaxMode,
-	})
-}
+func (a *Auth) clearCookie(w http.ResponseWriter) { a.setCookie(w, a.cookieName(), "", -1) }

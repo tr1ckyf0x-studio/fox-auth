@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-const maxDisplayName = 100
+const maxNameLength = 100 // of a display name and of a passkey name, in characters
 
 func (a *Auth) registerRegistrationRoutes() {
 	a.public("POST /register", a.handleRegister)
@@ -178,20 +178,20 @@ func (a *Auth) newRegistrant(w http.ResponseWriter, username, email, displayName
 	if !policyOK(w, password) {
 		return NewUser{}, false
 	}
-	if u.DisplayName, err = cleanDisplayName(displayName); err != nil {
+	if u.DisplayName, err = cleanName(displayName); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_display_name")
 		return NewUser{}, false
 	}
 	return NewUser{User: u}, true
 }
 
-var errDisplayName = errors.New("foxauth: invalid display name")
+var errInvalidName = errors.New("foxauth: invalid name")
 
-// cleanDisplayName trims the name and refuses what would break a page or a log line.
-func cleanDisplayName(s string) (string, error) {
+// cleanName trims a name a person chose and refuses what would break a page or a log line.
+func cleanName(s string) (string, error) {
 	s = strings.TrimSpace(s)
-	if utf8.RuneCountInString(s) > maxDisplayName || strings.IndexFunc(s, unicode.IsControl) >= 0 || !utf8.ValidString(s) {
-		return "", errDisplayName
+	if utf8.RuneCountInString(s) > maxNameLength || strings.IndexFunc(s, unicode.IsControl) >= 0 || !utf8.ValidString(s) {
+		return "", errInvalidName
 	}
 	return s, nil
 }
