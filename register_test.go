@@ -32,10 +32,10 @@ func tokenOf(t *testing.T, link string) string {
 	return token
 }
 
-// newInvite makes an invite as a fresh admin would and returns its token.
+// newInvite makes an invite as the service itself would and returns its token.
 func (e *testEnv) newInvite(in foxauth.NewInvite) (foxauth.Invite, string) {
 	e.t.Helper()
-	inv, link, err := e.Auth.CreateInvite(e.t.Context(), foxauth.User{ID: "admin-1"}, in)
+	inv, link, err := e.Auth.CreateInvite(e.t.Context(), foxauth.User{}, in)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestSetupLink(t *testing.T) {
 func TestSetupLinkDiesWhenAnAdminAppears(t *testing.T) {
 	env := newTestAuth(t, nil)
 	link, _ := env.Auth.SetupLink(t.Context())
-	env.AddUser("boss", foxauth.RoleAdmin)
+	env.addAdmin(foxauth.NewUser{User: foxauth.User{Username: "boss"}, PasswordHash: goodHash()})
 	status, body, _ := env.Register(reg(tokenOf(t, link), "root"))
 	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
 	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_users`); n != 1 {

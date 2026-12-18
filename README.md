@@ -16,6 +16,7 @@ minor versions; [CHANGELOG.md](CHANGELOG.md) says how. It needs Go 1.27.
 - [Start](#start)
 - [Configuration](#configuration)
 - [Registration](#registration)
+- [Changing settings later](#changing-settings-later)
 - [Routes](#routes)
 - [Notes for a front end](#notes-for-a-front-end)
 - [Security notes](#security-notes)
@@ -193,7 +194,7 @@ the log.
 | `InviteOnly` | Whoever has an invite |
 | `Closed` | Nobody but the first admin. Invites are refused as well, although an admin can still make them. |
 
-In every mode the setup link works while there is no admin, and
+In every mode the setup link works while there is no admin who can sign in, and
 [`RequiredGroup`](#who-may-sign-in) lets its members in through the provider.
 
 ### Invites
@@ -217,15 +218,20 @@ Opening an invite's link uses nothing up, so previews in messengers do no harm; 
 registration does. The link is shown once, when the invite is made. A used invite stays in the list
 as a record of who came by it.
 
+An invite for an **admin** works only while the admin who made it is one. Otherwise somebody could make
+it, lose the role and come back with it. After a demotion or a deletion it is `invite_invalid`, but still in the
+list. Invites for users stay good, and so does one your service makes itself, by `CreateInvite` with the zero `User`.
+
 ### The first admin
 
-`SetupLink` returns a link that makes whoever opens it the first admin, or `""` if there is an admin.
-Call it at each start and write it to the log, as in [Start](#start). This means:
+`SetupLink` returns a link that makes whoever opens it the first admin, or `""` if there is an admin who
+can sign in. Call it at each start and write it to the log, as in [Start](#start). This means:
 
 - Each call replaces the previous link. Only the newest one works, and for `InviteTTL` at most.
 - The log holds a secret until there is an admin. Afterwards all setup links are dead.
-- If a service has lost its last admin, which only an OIDC provider can bring about, the next start
-  shows a new link. It makes a new account; that admin can then promote the others.
+- If a service has no admin left who can sign in, the next start shows a new link. It makes a new account;
+  that admin can then promote others. It happens when an OIDC provider demotes the last admin, or
+  after a [change of settings](#changing-settings-later).
 - Where people confirm their address first (see below), a restart between the registration and the
   click in the letter ends that registration. Begin again with the new link.
 
@@ -262,6 +268,29 @@ confirmed it loses the address and keeps everything else. Only addresses stored 
   digit. Capital letters and spaces around it are corrected, so `"Alice "` signs in as `alice`.
 - An address must be ASCII. It is stored in lower case.
 - A display name has at most 100 characters.
+
+## Changing settings later
+
+Settings are read at the start of the service, and accounts stay as they were made. So a new setting can
+leave people without a way to sign in. Nothing is deleted: setting it back brings everybody back.
+
+| Change | What it does to existing accounts |
+|---|---|
+| `ByUsername` to `ByEmail` | People sign in with their address from now on. **Whoever has none cannot** use their password, and nobody can add it for them. They can add it themselves while they are still signed in, or after signing in with a passkey, by `POST /email`. |
+| `ByEmail` to `ByUsername` | **Nobody can** use their password: these accounts have no username, and there is no way to get one. Passkeys still work. |
+| `OIDC` switched off | Whoever came through the provider has no password here and **cannot sign in**. Open sessions go on. |
+| `OIDC` with another `Issuer` | The same, and whoever comes through the new provider gets a new account. A changed spelling of the same address is another issuer too. |
+| `RequiredGroup` or `AdminGroup` added | It applies to each person at their next sign-in through the provider. With `AdminGroup` admins who are not in the group lose the role then. |
+| `Registration` | Nothing. Invites that are out are refused while the mode is `Closed`. |
+| `Mailer` added | Addresses from before stay unconfirmed. They still work as a login, but get no letter for a new password until they are confirmed with `POST /email`. |
+| `PublicURL` with another host | Everybody is signed out and every passkey is useless. Links already sent lead to the old address. |
+
+Choose `Identifier` **once**, before the first account.
+
+If a change leaves **no admin who can sign in**, `SetupLink` gives a link again, and the log has a warning with the
+number of admins it concerns. The link makes a new admin, as at the first start. To count as able to sign in an
+admin needs a password and a login name of the current `Identifier`, or an account from the current `Issuer`; a
+passkey alone does not count, since its device may be out of reach.
 
 ## Routes
 
@@ -356,7 +385,7 @@ These exist only with `Config.OIDC`.
 
 | Route | Input | Answer |
 |---|---|---|
-| `GET /oidc/start` | `?return=/page`, optional | A redirect to the provider, so it can be a plain link. A failure is a redirect to `Links.Login`. |
+| `GET /oidc/start` | `?return=/page`, optional | A redirect to the provider, so it can be a plain link. A failure is a redirect to `Links.Login`. Only for following a link: an image, a script or `fetch` gets 400 `bad_request`. |
 | `POST /oidc/start` | Body: `token` of an invite or a setup link, `return`; both optional | 200 `{"url": "..."}`: send the browser there. Errors: 429; 503 `provider_unavailable` |
 | `GET /oidc/callback` | From the provider | A redirect to `return`, or to `Links.Login` after a failure |
 
@@ -367,13 +396,13 @@ These exist only with `Config.OIDC`.
 |---|---|
 | `no_access` | Not in `RequiredGroup`, or a new person without an invite in the mode `InviteOnly` |
 | `registration_closed` | A new person in the mode `Closed` |
-| `invite_invalid` | The invite is used, expired or unknown |
+| `invite_invalid` | The invite is used, expired or unknown, or its creator [may not give what it grants](#invites) |
 | `email_taken` | With `ByEmail`: another account has confirmed this address |
 | `ceremony_expired` | The sign-in was begun in another browser, more than 10 minutes ago, or is finished already |
 | `provider_denied` | The provider sent an error, for example because the person declined |
 | `provider_error` | The provider's answer is not good; the log has a warning with the reason |
 | `provider_unavailable` | The provider cannot be reached; the log has a warning |
-| `too_many_attempts` | See [Limits](#limits) |
+| `too_many_attempts` | Only at the start, see [Limits](#limits) |
 | `internal` | A fault of the service |
 
 ### For admins
@@ -476,7 +505,7 @@ What a service owner should know.
 | What | Limit |
 |---|---|
 | Wrong passwords for one account, at sign-in and where the current password is asked for | 10 in 15 minutes |
-| Failed sign-ins from one address, in all three ways together | 30 in 15 minutes |
+| Failed sign-ins from one address, by password and by passkey together | 30 in 15 minutes |
 | Registrations and checks of an invite, together, from one address | 30 in 15 minutes; with a good invite they do not count, except where people confirm first |
 | Tries of a link for a new password, from one address | 30 in 15 minutes |
 | Tries of a link that confirms an address, from one address | 30 in 15 minutes |
@@ -490,6 +519,8 @@ What a service owner should know.
   much.
 - Ten wrong guesses lock the account's password sign-in for everybody, its owner included, until the 15
   minutes are over or the password is reset. Passkeys and the provider still work.
+- The way back from the provider, `GET /oidc/callback`, has no limit: there is nothing to guess, and any page could
+  make a visitor's browser use the limit up.
 - IPv6 addresses count by their /64.
 - A letter over the limit is left out without a word, because the answer must not tell who has an
   account.
@@ -605,7 +636,8 @@ one for them, such as `groups`.
 - They are checked **at sign-in, not during a session**. Somebody taken out of a group stays signed in as
   before until their next sign-in. To shut somebody out at once, delete their account here as well.
 - A person who signs in and is **no longer in `RequiredGroup`** is refused, and all their sessions end. With
-  `AdminGroup` they also lose the admin role. This happens even to the last admin.
+  `AdminGroup` they also lose the admin role, and with it the [invites for admins](#invites) they made. This
+  happens even to the last admin. Without `AdminGroup` the role is yours to take: demote or delete them here.
 - It concerns only the account from the provider. A password the same person also has here keeps working,
   because it belongs to another account.
 - So a provider that **stops sending the groups claim**, after a change of its settings for example, signs

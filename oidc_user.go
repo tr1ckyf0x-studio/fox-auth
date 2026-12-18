@@ -92,7 +92,7 @@ func (a *Auth) registerOIDCUser(ctx context.Context, id oidcIdentity, invite []b
 	nu := a.newOIDCUser(id)
 	base := nu.Username
 	for try := 1; ; {
-		_, err := a.store.Register(ctx, nu, invite)
+		_, err := a.store.Register(ctx, nu, invite, a.signInWays())
 		switch {
 		case errors.Is(err, ErrOnRegister): // the service's own error, whatever it wraps: first
 			return "", err

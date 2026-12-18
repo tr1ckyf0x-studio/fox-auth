@@ -90,7 +90,8 @@ type Auth struct {
 
 	mux *http.ServeMux // every route under /api/auth/, see http.go
 
-	// Guesses at passwords are limited per account and per address, see login.
+	// Guesses at passwords are limited per account and per address, see handleLogin. Sign-ins by
+	// passkey count against the address too.
 	byAccount, byAddress *limiter
 	// byInvite limits guesses at invite tokens per address, on /register and /invite/check.
 	byInvite *limiter

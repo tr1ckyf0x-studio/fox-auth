@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -593,7 +594,7 @@ func TestOIDCModes(t *testing.T) {
 			// A known identity signs in whatever the mode.
 			_, err := env.Store.Register(t.Context(), foxauth.NewUser{
 				User: foxauth.User{ID: "u1", Username: "fox", Role: "user", CreatedAt: env.Clock.Now()}, Issuer: p.Issuer, Subject: "sub-1",
-			}, nil)
+			}, nil, foxauth.SignInWays{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -645,6 +646,21 @@ func TestOIDCInvite(t *testing.T) {
 	if len(data) != 2 {
 		t.Errorf("%d registrations", len(data))
 	}
+}
+
+// The whole way out: the provider demotes an admin, and an invite they made earlier lets nobody in.
+func TestOIDCAdminInviteOfAShutOutAdmin(t *testing.T) {
+	env, p := newOIDCAuth(t, all(withMode(foxauth.InviteOnly), withGroups("den", "boss"), withoutMailer))
+	u := env.wantOIDC(p, otto().but(person{"groups": []string{"den", "boss"}}))
+	_, link, err := env.Auth.CreateInvite(t.Context(), u, foxauth.NewInvite{Role: foxauth.RoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.wantOIDCRefused(p, otto().but(person{"groups": []string{}}), "no_access")
+	status, body, _ := env.Register(reg(tokenOf(t, link), "back"))
+	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+	other := otto().but(person{"sub": "sub-2", "groups": []string{"den"}})
+	env.wantRedirect(p.approve(env.beginWithInvite(tokenOf(t, link)), other), "/login?error=invite_invalid")
 }
 
 func TestOIDCInviteIsNeverStoredInTheClear(t *testing.T) {
@@ -988,31 +1004,60 @@ func TestOIDCStartLimitPerAddress(t *testing.T) {
 	env.beginOIDC("")
 }
 
-func TestOIDCCallbackLimitPerAddress(t *testing.T) {
+// Any page can make a visitor's browser open the callback, for example with image tags. That must not use
+// up the allowance with which the visitor signs in.
+func TestOIDCCallbackCountsAgainstNobody(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
-	for range 35 { // a sign-in that succeeds is no guess
-		env.wantOIDC(p, otto())
-	}
+	env.AddPasswordUser("fox", "")
 	callback := p.approve(env.beginOIDC(""), otto())
-	secret := env.oidcSecret()
 	visitor := env.Browser()
-	for range 30 {
+	for range 35 {
 		visitor.wantRedirect(oidcCallback, "/login?error=ceremony_expired")
 	}
-	env.wantRedirect(callback, "/login?error=too_many_attempts")
-	status, body, _ := env.PostLogin("fox", goodPassword) // one allowance for both
-	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
-	// The refusal used the ceremony up all the same.
-	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_tokens WHERE token_hash = ?`, foxauth.HashSecret(secret)); n != 0 {
-		t.Error("the ceremony can still be used")
-	}
+	env.wantRedirect(callback, "/")
+	visitor.SignIn("fox")
+	status, body, _ := visitor.Post(loginFinish, "{}")
+	wantError(t, status, body, http.StatusBadRequest, "ceremony_expired") // and not 429
 }
 
-func TestOIDCFaultGivesTheAttemptBack(t *testing.T) {
+func TestOIDCFaultsCountAgainstNobody(t *testing.T) {
 	env, p := newOIDCAuth(t, openOIDC)
 	env.Exec(`CREATE TRIGGER no_more BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(ABORT, 'full'); END`)
 	for range 32 {
 		env.wantOIDCRefused(p, otto(), "internal")
+	}
+}
+
+// Only a person who follows a link begins a sign-in: an image or a prefetch is refused and leaves nothing behind.
+func TestOIDCStartIsForNavigation(t *testing.T) {
+	env, _ := newOIDCAuth(t, openOIDC)
+	start := func(mode string) (int, string, http.Header) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, env.Server.URL+oidcStart, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Sec-Fetch-Mode", mode)
+		resp, err := http.DefaultTransport.RoundTrip(req) // follows no redirect
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body), resp.Header
+	}
+	for i := range 65 { // more than the limit of sign-ins begun
+		status, body, hdr := start([]string{"no-cors", "cors", "same-origin"}[i%3])
+		wantError(t, status, body, http.StatusBadRequest, "bad_request")
+		if len(hdr.Values("Set-Cookie")) != 0 {
+			t.Fatal("a cookie was set")
+		}
+	}
+	if n := env.QueryInt(`SELECT COUNT(*) FROM auth_tokens`); n != 0 {
+		t.Errorf("%d ceremonies stored", n)
+	}
+	if status, _, hdr := start("navigate"); status != http.StatusFound || !strings.Contains(hdr.Get("Location"), "/authorize?") {
+		t.Errorf("a link answered %d to %q", status, hdr.Get("Location"))
 	}
 }
 

@@ -89,7 +89,7 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	nu.ID, nu.CreatedAt, nu.Role = newID(), a.cfg.Now(), RoleUser
 
-	user, err := a.store.Register(r.Context(), nu, invite)
+	user, err := a.store.Register(r.Context(), nu, invite, a.signInWays())
 	switch {
 	case errors.Is(err, ErrOnRegister): // the service's own error, whatever it wraps: first
 		fail("register", err)

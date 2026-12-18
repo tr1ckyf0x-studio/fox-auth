@@ -404,14 +404,28 @@ func (s *Store) ShutOut(ctx context.Context, userID string, demote bool) error {
 	return nil
 }
 
-// CountAdmins is how SetupLink knows whether the service still needs its first admin.
+// CountAdmins counts every admin, also those who cannot sign in now.
 func (s *Store) CountAdmins(ctx context.Context) (int, error) {
-	return countAdmins(ctx, s.db)
+	return countAdmins(ctx, s.db, `TRUE`)
 }
 
-func countAdmins(ctx context.Context, q queryer) (int, error) {
+// CountAbleAdmins is how SetupLink knows whether the service needs a setup link.
+func (s *Store) CountAbleAdmins(ctx context.Context, ways foxauth.SignInWays) (int, error) {
+	return countAbleAdmins(ctx, s.db, ways)
+}
+
+func countAbleAdmins(ctx context.Context, q queryer, ways foxauth.SignInWays) (int, error) {
+	login := `username`
+	if ways.Identifier == foxauth.ByEmail {
+		login = `email`
+	}
+	return countAdmins(ctx, q, `(password_hash <> '' AND `+login+` <> ''
+		OR id IN (SELECT user_id FROM auth_identities WHERE issuer = ?))`, ways.Issuer)
+}
+
+func countAdmins(ctx context.Context, q queryer, where string, args ...any) (int, error) {
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = ?`, string(foxauth.RoleAdmin)).Scan(&n)
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE role = 'admin' AND `+where, args...).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("foxauth/sqlite: count admins: %w", err)
 	}

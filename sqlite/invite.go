@@ -115,6 +115,12 @@ func (s *Store) RevokeInvite(ctx context.Context, id string) error {
 	return foxauth.ErrUsed
 }
 
+// inviteHasItsCreator is false for an invite that grants admin and was made by somebody who is not an
+// admin now. It sits inside the statement that spends the invite, so a demotion or a deletion that
+// finished a moment before counts.
+const inviteHasItsCreator = `(auth_invites.role <> 'admin' OR auth_invites.created_by = '' OR EXISTS (
+	SELECT 1 FROM auth_users u WHERE u.id = auth_invites.created_by AND u.role = 'admin'))`
+
 // Register creates the account and spends the invite in one transaction, with OnRegister inside it.
 //
 // It does not rely on the service's DSN asking for immediate transactions: the invite is
@@ -122,7 +128,7 @@ func (s *Store) RevokeInvite(ctx context.Context, id string) error {
 // A read first would take a read snapshot, and upgrading it later fails with "database is
 // locked" (SQLITE_BUSY) when another writer got in between, whatever busy_timeout says.
 // The losers of a race wait for the lock, then find the invite spent.
-func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []byte) (foxauth.User, error) {
+func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []byte, ways foxauth.SignInWays) (foxauth.User, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return foxauth.User{}, fmt.Errorf("foxauth/sqlite: register: %w", err)
@@ -136,7 +142,7 @@ func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []by
 		var setup bool
 		err := tx.QueryRowContext(ctx,
 			`UPDATE auth_invites SET used_at = ?, used_by = ?
-			 WHERE token_hash = ? AND used_at = 0 AND expires_at > ?
+			 WHERE token_hash = ? AND used_at = 0 AND expires_at > ? AND `+inviteHasItsCreator+`
 			 RETURNING role, data, setup`, now, n.ID, inviteHash, now).Scan(&role, &raw, &setup)
 		if errors.Is(err, sql.ErrNoRows) {
 			return foxauth.User{}, foxauth.ErrUsed
@@ -146,7 +152,7 @@ func (s *Store) Register(ctx context.Context, n foxauth.NewUser, inviteHash []by
 		}
 		if setup {
 			// Checked here, with the write lock held, so two setup links cannot both make an admin.
-			admins, err := countAdmins(ctx, tx)
+			admins, err := countAbleAdmins(ctx, tx, ways)
 			if err != nil {
 				return foxauth.User{}, err
 			}

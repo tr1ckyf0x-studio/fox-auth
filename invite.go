@@ -36,7 +36,8 @@ type NewInvite struct {
 	Data json.RawMessage
 }
 
-// CreateInvite makes an invite for by (who may be the zero User) and returns it with its link.
+// CreateInvite makes an invite for by and returns it with its link. by may be the zero User, for an
+// invite of the service itself. Otherwise an invite for an admin works only while by is an admin.
 // The link is the only place the secret ever appears. Services call it directly as well as
 // through the admin route, so it checks its input itself.
 func (a *Auth) CreateInvite(ctx context.Context, by User, in NewInvite) (inv Invite, link string, err error) {
@@ -85,9 +86,12 @@ func (in NewInvite) check() error {
 }
 
 // SetupLink makes the link that turns whoever opens it into the first admin, for a service
-// that has just been installed. It returns "" once an admin exists. Setup links are accepted
-// even when registration is Closed, and they are refused again at registration if an admin has
-// appeared since.
+// that has just been installed. It returns "" once there is an admin who can sign in. Setup links are
+// accepted even when registration is Closed, and they are refused again at registration if such an
+// admin has appeared since.
+//
+// After a change of settings, such as another Identifier or OIDC switched off, the admins may all be
+// left without a way in. Then there is a link again, and the log has a warning.
 //
 // Calling it again replaces the previous link. A service that calls it at every start therefore
 // also ends a first admin's registration that is still waiting for its letter to be opened; the
@@ -97,26 +101,49 @@ func (in NewInvite) check() error {
 // address is confirmed, like any other. The first admin therefore needs letters that arrive; if
 // none comes, the log says why.
 func (a *Auth) SetupLink(ctx context.Context) (string, error) {
+	able, err := a.store.CountAbleAdmins(ctx, a.signInWays())
+	if err != nil || able > 0 {
+		return "", err
+	}
 	admins, err := a.store.CountAdmins(ctx)
 	if err != nil {
 		return "", err
 	}
-	if admins > 0 {
-		return "", nil
-	}
 	_, link, err := a.createInvite(ctx, "", NewInvite{Role: RoleAdmin}, true)
+	if err == nil && admins > 0 {
+		a.cfg.Logger.WarnContext(ctx, "foxauth: no admin can sign in, so there is a setup link again. "+
+			"Perhaps Identifier was changed, or OIDC was switched off or has another Issuer: "+
+			"their accounts have no login name or no provider now", "admins", admins)
+	}
 	return link, err
 }
 
+// signInWays are the ways to sign in that the settings offer.
+func (a *Auth) signInWays() SignInWays {
+	ways := SignInWays{Identifier: a.cfg.Identifier}
+	if a.cfg.OIDC != nil {
+		ways.Issuer = a.cfg.OIDC.Issuer
+	}
+	return ways
+}
+
 // usable says whether inv can still be spent; a missing invite cannot. A setup link also dies
-// when an admin exists; the store checks that again inside the registration transaction.
+// when an admin can sign in, and an invite that grants admin when its creator no longer is one. The store
+// checks all of it again inside the registration transaction.
 func (a *Auth) usable(ctx context.Context, inv *Invite) (bool, error) {
 	if inv == nil || !inv.UsedAt.IsZero() || !a.cfg.Now().Before(inv.ExpiresAt) {
 		return false, nil
 	}
 	if inv.Setup {
-		admins, err := a.store.CountAdmins(ctx)
-		return admins == 0, err
+		able, err := a.store.CountAbleAdmins(ctx, a.signInWays())
+		return able == 0, err
+	}
+	if inv.Role == RoleAdmin && inv.CreatedBy != "" {
+		creator, err := a.store.UserByID(ctx, inv.CreatedBy)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return err == nil && creator.Role == RoleAdmin, err
 	}
 	return true, nil
 }

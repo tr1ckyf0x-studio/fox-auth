@@ -21,7 +21,7 @@ func external(id, username, subject string) foxauth.NewUser {
 
 func register(t *testing.T, s *sqlite.Store, n foxauth.NewUser) {
 	t.Helper()
-	if _, err := s.Register(t.Context(), n, nil); err != nil {
+	if _, err := s.Register(t.Context(), n, nil, foxauth.SignInWays{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -55,16 +55,16 @@ func TestIdentityIsUnique(t *testing.T) {
 	register(t, s, first)
 	again := first
 	again.ID = "u2"
-	if _, err := s.Register(ctx, again, nil); !errors.Is(err, foxauth.ErrIdentityTaken) || !errors.Is(err, foxauth.ErrTaken) {
+	if _, err := s.Register(ctx, again, nil, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrIdentityTaken) || !errors.Is(err, foxauth.ErrTaken) {
 		t.Errorf("same identity, name and address: %v", err)
 	}
-	if _, err := s.Register(ctx, external("u3", "wolf", "sub-1"), nil); !errors.Is(err, foxauth.ErrIdentityTaken) {
+	if _, err := s.Register(ctx, external("u3", "wolf", "sub-1"), nil, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrIdentityTaken) {
 		t.Errorf("same identity, another name: %v", err)
 	}
 	if _, err := s.UserByUsername(ctx, "wolf"); !errors.Is(err, foxauth.ErrNotFound) {
 		t.Errorf("the refused account was created: %v", err)
 	}
-	if _, err := s.Register(ctx, external("u4", "fox", "sub-2"), nil); !errors.Is(err, foxauth.ErrUsernameTaken) {
+	if _, err := s.Register(ctx, external("u4", "fox", "sub-2"), nil, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrUsernameTaken) {
 		t.Errorf("another identity, same name: %v", err)
 	}
 }
@@ -79,7 +79,7 @@ func TestSameIdentityInParallelWithoutImmediateTx(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range workers {
 		wg.Go(func() {
-			_, errs[i] = s.Register(t.Context(), external(fmt.Sprintf("u%d", i), fmt.Sprintf("fox-%d", i), "sub-1"), nil)
+			_, errs[i] = s.Register(t.Context(), external(fmt.Sprintf("u%d", i), fmt.Sprintf("fox-%d", i), "sub-1"), nil, foxauth.SignInWays{})
 		})
 	}
 	wg.Wait()
@@ -99,6 +99,7 @@ func TestSameIdentityInParallelWithoutImmediateTx(t *testing.T) {
 
 func TestRegisterKeepsAFixedRole(t *testing.T) {
 	s := newStore(t)
+	addAdmin(t, s, "admin", "boss") // who made the invite
 	ctx := t.Context()
 	inv := newInvite("i1", t0.AddDate(0, 0, 7))
 	inv.Role = foxauth.RoleAdmin
@@ -107,7 +108,7 @@ func TestRegisterKeepsAFixedRole(t *testing.T) {
 	}
 	n := external("u1", "fox", "sub-1")
 	n.CreatedAt, n.FixedRole = t0, true
-	if u, err := s.Register(ctx, n, []byte("h1")); err != nil || u.Role != foxauth.RoleUser {
+	if u, err := s.Register(ctx, n, []byte("h1"), foxauth.SignInWays{}); err != nil || u.Role != foxauth.RoleUser {
 		t.Errorf("role %q, %v", u.Role, err)
 	}
 	if u, err := s.UserByID(ctx, "u1"); err != nil || u.Role != foxauth.RoleUser {
@@ -165,7 +166,7 @@ func TestHalfAnIdentityIsRefused(t *testing.T) {
 		if _, err := s.CreateUser(t.Context(), n); err == nil {
 			t.Errorf("CreateUser accepted %q", half)
 		}
-		if _, err := s.Register(t.Context(), n, nil); err == nil {
+		if _, err := s.Register(t.Context(), n, nil, foxauth.SignInWays{}); err == nil {
 			t.Errorf("Register accepted %q", half)
 		}
 	}

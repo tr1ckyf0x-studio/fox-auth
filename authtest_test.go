@@ -275,11 +275,11 @@ func (s *countingStore) CreateIdentitySession(ctx context.Context, userID string
 	return s.Store.CreateIdentitySession(ctx, userID, sess, tokenHash, issuer, subject)
 }
 
-func (s *countingStore) Register(ctx context.Context, u foxauth.NewUser, inviteHash []byte) (foxauth.User, error) {
+func (s *countingStore) Register(ctx context.Context, u foxauth.NewUser, inviteHash []byte, ways foxauth.SignInWays) (foxauth.User, error) {
 	if s.beforeRegister != nil {
 		s.beforeRegister()
 	}
-	return s.Store.Register(ctx, u, inviteHash)
+	return s.Store.Register(ctx, u, inviteHash, ways)
 }
 
 func (s *countingStore) TouchSession(ctx context.Context, id string, lastSeen, expiresAt time.Time) error {

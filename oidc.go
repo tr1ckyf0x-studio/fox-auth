@@ -49,8 +49,13 @@ type oidcCeremony struct {
 	InviteHash []byte `json:"invite_hash,omitempty"`
 }
 
-// handleStartOIDC is a plain link on the sign-in page, so it answers with redirects only.
+// handleStartOIDC is a plain link on the sign-in page, so a person is answered with redirects only.
 func (a *Auth) handleStartOIDC(w http.ResponseWriter, r *http.Request) {
+	// An image or a script of another page is no person, and must not use up the visitor's limit.
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" && mode != "navigate" {
+		writeError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 	if ok, _ := a.byOIDCStart.take(addressKey(a.clientIP(r))); !ok {
 		a.redirectToLogin(w, r, "too_many_attempts")
 		return
@@ -127,15 +132,13 @@ func (a *Auth) returnPath(s string) string {
 
 // handleOIDCCallback is where the provider sends the browser back to. A person is looking at it,
 // so every answer is a redirect.
+//
+// It counts against no limit. Any page can make a visitor's browser come here, and a count would let
+// that page use up the visitor's sign-ins. There is nothing to guess either: the secrets have 256 bits,
+// and only a ceremony that byOIDCStart let through reaches the provider.
 func (a *Auth) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	var begun oidcCeremony
 	_, err := a.takeCeremony(w, r, a.oidcCookieName(), tokenOIDC, &begun)
-
-	key := addressKey(a.clientIP(r))
-	if ok, _ := a.byAddress.take(key); !ok {
-		a.redirectToLogin(w, r, "too_many_attempts")
-		return
-	}
 	switch {
 	case errors.Is(err, ErrUsed):
 		err = &oidcRefusal{oidcExpired, "no sign-in is under way in this browser"}
@@ -143,14 +146,9 @@ func (a *Auth) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		err = a.finishOIDC(w, r, begun)
 	}
 	if err != nil {
-		code := a.oidcErrorCode(r, err)
-		if code == "internal" {
-			a.byAddress.giveBack(key) // a fault of ours is no guess
-		}
-		a.redirectToLogin(w, r, code)
+		a.redirectToLogin(w, r, a.oidcErrorCode(r, err))
 		return
 	}
-	a.byAddress.giveBack(key)
 	http.Redirect(w, r, begun.Return, http.StatusFound)
 }
 

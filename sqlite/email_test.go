@@ -288,7 +288,10 @@ func TestConfirmedAddressWins(t *testing.T) {
 			return s.ConfirmEmail(t.Context(), []byte("c"), t0)
 		},
 		"CreateUser": func(s *sqlite.Store) error { _, err := s.CreateUser(t.Context(), confirmed); return err },
-		"Register":   func(s *sqlite.Store) error { _, err := s.Register(t.Context(), confirmed, nil); return err },
+		"Register": func(s *sqlite.Store) error {
+			_, err := s.Register(t.Context(), confirmed, nil, foxauth.SignInWays{})
+			return err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, holderConfirmed := range []bool{false, true} {
@@ -334,7 +337,7 @@ func TestOnlyASuccessfulConfirmationMovesAnAddress(t *testing.T) {
 	if _, err := s.CreateUser(t.Context(), sameName); !errors.Is(err, foxauth.ErrUsernameTaken) {
 		t.Errorf("CreateUser: %v", err)
 	}
-	if _, err := s.Register(t.Context(), sameName, nil); !errors.Is(err, foxauth.ErrUsernameTaken) {
+	if _, err := s.Register(t.Context(), sameName, nil, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrUsernameTaken) {
 		t.Errorf("Register: %v", err)
 	}
 	if _, err := s.CreateUser(t.Context(), newUser("u4", "dog", "shared@example.com")); !errors.Is(err, foxauth.ErrEmailTaken) {

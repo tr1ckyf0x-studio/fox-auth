@@ -56,7 +56,7 @@ func TestRegisterSpendsInviteOnce(t *testing.T) {
 	if err := s.CreateInvite(ctx, newInvite("i1", day0.Add(time.Hour)), hashA); err != nil {
 		t.Fatal(err)
 	}
-	u, err := s.Register(ctx, registrant("u1", "one", day0), hashA)
+	u, err := s.Register(ctx, registrant("u1", "one", day0), hashA, foxauth.SignInWays{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestRegisterSpendsInviteOnce(t *testing.T) {
 	if inv.UsedBy != "u1" || !inv.UsedAt.Equal(day0) {
 		t.Errorf("invite = %+v", inv)
 	}
-	if _, err := s.Register(ctx, registrant("u2", "two", day0), hashA); !errors.Is(err, foxauth.ErrUsed) {
+	if _, err := s.Register(ctx, registrant("u2", "two", day0), hashA, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrUsed) {
 		t.Errorf("second use: %v", err)
 	}
 	if _, err := s.UserByID(ctx, "u2"); !errors.Is(err, foxauth.ErrNotFound) {
@@ -77,13 +77,14 @@ func TestRegisterSpendsInviteOnce(t *testing.T) {
 
 func TestRegisterTakesRoleFromInvite(t *testing.T) {
 	s := newStore(t)
+	addAdmin(t, s, "admin", "boss") // who made the invite
 	in := newInvite("i1", day0.Add(time.Hour))
 	in.Role = foxauth.RoleAdmin
 	if err := s.CreateInvite(t.Context(), in, hashA); err != nil {
 		t.Fatal(err)
 	}
 	n := registrant("u1", "one", day0) // asks for the role user
-	if u, err := s.Register(t.Context(), n, hashA); err != nil || u.Role != foxauth.RoleAdmin {
+	if u, err := s.Register(t.Context(), n, hashA, foxauth.SignInWays{}); err != nil || u.Role != foxauth.RoleAdmin {
 		t.Errorf("user = %+v, %v", u, err)
 	}
 }
@@ -93,7 +94,7 @@ func TestRegisterRefusesExpired(t *testing.T) {
 	if err := s.CreateInvite(t.Context(), newInvite("i1", day0.Add(time.Hour)), hashA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Register(t.Context(), registrant("u1", "one", day0.Add(time.Hour)), hashA); !errors.Is(err, foxauth.ErrUsed) {
+	if _, err := s.Register(t.Context(), registrant("u1", "one", day0.Add(time.Hour)), hashA, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrUsed) {
 		t.Errorf("at the expiry second: %v", err)
 	}
 }
@@ -107,12 +108,12 @@ func TestRegisterTakenKeepsInvite(t *testing.T) {
 	if err := s.CreateInvite(ctx, newInvite("i1", day0.Add(time.Hour)), hashA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Register(ctx, registrant("u1", "fox", day0), hashA); !errors.Is(err, foxauth.ErrUsernameTaken) || !errors.Is(err, foxauth.ErrTaken) {
+	if _, err := s.Register(ctx, registrant("u1", "fox", day0), hashA, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrUsernameTaken) || !errors.Is(err, foxauth.ErrTaken) {
 		t.Errorf("username: %v", err)
 	}
 	n := registrant("u1", "new", day0)
 	n.Email = "fox@example.com"
-	if _, err := s.Register(ctx, n, hashA); !errors.Is(err, foxauth.ErrEmailTaken) || errors.Is(err, foxauth.ErrUsernameTaken) {
+	if _, err := s.Register(ctx, n, hashA, foxauth.SignInWays{}); !errors.Is(err, foxauth.ErrEmailTaken) || errors.Is(err, foxauth.ErrUsernameTaken) {
 		t.Errorf("email: %v", err)
 	}
 	if inv, _ := s.InviteByHash(ctx, hashA); !inv.UsedAt.IsZero() {
@@ -122,33 +123,71 @@ func TestRegisterTakenKeepsInvite(t *testing.T) {
 
 func TestRegisterWithoutInvite(t *testing.T) {
 	s := newStore(t)
-	if u, err := s.Register(t.Context(), registrant("u1", "one", day0), nil); err != nil || u.Username != "one" {
+	if u, err := s.Register(t.Context(), registrant("u1", "one", day0), nil, foxauth.SignInWays{}); err != nil || u.Username != "one" {
 		t.Errorf("user = %+v, %v", u, err)
 	}
 }
 
-func TestRegisterSetupInviteNeedsNoAdmin(t *testing.T) {
-	db := openDB(t)
-	s, err := sqlite.New(t.Context(), db, sqlite.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	in := newInvite("i1", day0.Add(time.Hour))
-	in.Role, in.Setup = foxauth.RoleAdmin, true
-	if err := s.CreateInvite(ctx, in, hashA); err != nil {
-		t.Fatal(err)
-	}
-	admin := newUser("a1", "boss", "")
-	admin.Role = foxauth.RoleAdmin
-	if _, err := s.CreateUser(ctx, admin); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Register(ctx, registrant("u1", "late", day0), hashA); !errors.Is(err, foxauth.ErrUsed) {
-		t.Errorf("setup link after an admin exists: %v", err)
-	}
-	if n := queryInt(t, db, `SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != 0 {
-		t.Errorf("the refused setup link was spent")
+// A setup link works while there is no admin who can sign in, whatever way in the settings offer.
+func TestRegisterSetupInviteNeedsNoAbleAdmin(t *testing.T) {
+	const issuer = "https://idp.example.com"
+	byUsername := foxauth.SignInWays{Identifier: foxauth.ByUsername}
+	byEmail := foxauth.SignInWays{Identifier: foxauth.ByEmail}
+	for name, c := range map[string]struct {
+		username, email, hash, issuer string
+		ways                          foxauth.SignInWays
+		able                          bool
+	}{
+		"username and password":       {"boss", "", "hash", "", byUsername, true},
+		"the default identifier":      {"boss", "", "hash", "", foxauth.SignInWays{}, true},
+		"address and password":        {"", "boss@example.com", "hash", "", byEmail, true},
+		"username without a password": {"boss", "", "", "", byUsername, false},
+		"username, but by email":      {"boss", "", "hash", "", byEmail, false},
+		"address, but by username":    {"", "boss@example.com", "hash", "", byUsername, false},
+		"the provider":                {"boss", "", "", issuer, foxauth.SignInWays{Issuer: issuer}, true},
+		"another provider":            {"boss", "", "", issuer, foxauth.SignInWays{Issuer: issuer + "/"}, false},
+		"no provider now":             {"boss", "", "", issuer, byUsername, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openDB(t)
+			s, err := sqlite.New(t.Context(), db, sqlite.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			in := newInvite("i1", day0.Add(time.Hour))
+			in.Role, in.Setup, in.CreatedBy = foxauth.RoleAdmin, true, ""
+			if err := s.CreateInvite(ctx, in, hashA); err != nil {
+				t.Fatal(err)
+			}
+			admin := newUser("a1", c.username, c.email)
+			admin.Role, admin.PasswordHash, admin.Issuer = foxauth.RoleAdmin, c.hash, c.issuer
+			if c.issuer != "" {
+				admin.Subject = "sub-1"
+			}
+			user := newUser("u0", "fox", "fox@example.com") // no admin, so no obstacle
+			user.PasswordHash = "hash"
+			for _, u := range []foxauth.NewUser{admin, user} {
+				if _, err := s.CreateUser(ctx, u); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			able, spent := 0, 1
+			var want error
+			if c.able {
+				able, spent, want = 1, 0, foxauth.ErrUsed
+			}
+			if n, err := s.CountAbleAdmins(ctx, c.ways); err != nil || n != able {
+				t.Errorf("CountAbleAdmins = %d, %v, want %d", n, err, able)
+			}
+			if _, err := s.Register(ctx, registrant("u1", "late", day0), hashA, c.ways); !errors.Is(err, want) {
+				t.Errorf("Register = %v, want %v", err, want)
+			}
+			if n := queryInt(t, db, `SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != spent {
+				t.Errorf("%d setup links spent, want %d", n, spent)
+			}
+		})
 	}
 }
 
@@ -195,7 +234,7 @@ func TestInvitesAndRevoke(t *testing.T) {
 	if err := s.RevokeInvite(ctx, "setup"); !errors.Is(err, foxauth.ErrNotFound) {
 		t.Errorf("setup link by id: %v", err)
 	}
-	if _, err := s.Register(ctx, registrant("u1", "one", day0), []byte{2}); err != nil {
+	if _, err := s.Register(ctx, registrant("u1", "one", day0), []byte{2}, foxauth.SignInWays{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RevokeInvite(ctx, "new"); !errors.Is(err, foxauth.ErrUsed) {
@@ -214,7 +253,7 @@ func TestOnRegisterRollsBack(t *testing.T) {
 	if err := s.CreateInvite(t.Context(), newInvite("i1", day0.Add(time.Hour)), hashA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Register(t.Context(), registrant("u1", "one", day0), hashA); !errors.Is(err, boom) {
+	if _, err := s.Register(t.Context(), registrant("u1", "one", day0), hashA, foxauth.SignInWays{}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v", err)
 	}
 	if inv, _ := s.InviteByHash(t.Context(), hashA); !inv.UsedAt.IsZero() {
@@ -244,7 +283,7 @@ func TestRegisterRace(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_, errs[i] = s.Register(t.Context(), registrant(fmt.Sprintf("u%d", i), fmt.Sprintf("user%d", i), day0), hashA)
+					_, errs[i] = s.Register(t.Context(), registrant(fmt.Sprintf("u%d", i), fmt.Sprintf("user%d", i), day0), hashA, foxauth.SignInWays{})
 				}()
 			}
 			wg.Wait()

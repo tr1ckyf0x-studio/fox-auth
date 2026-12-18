@@ -65,6 +65,8 @@ which say who may call it, and into the tables of the README.
 - A session or a credential is inserted only while what was verified is still true: the same password hash, the
   passkey, the identity. The condition is in the `INSERT` itself. Otherwise a reset that finishes meanwhile
   would leave a thief signed in.
+- A limit must not be one that another site can use up for a visitor: `GET` routes are not protected by the
+  cross-site check, so `/oidc/callback` counts nothing and `/oidc/start` refuses what is not a navigation.
 - An attempt is counted before the check and given back afterwards (`limiter.take`, `giveBack`). Counting
   after it lets a burst of parallel guesses through.
 - The errors of the service's `OnRegister` are wrapped in `ErrOnRegister`. Test for it first, as it may wrap
@@ -83,6 +85,10 @@ which say who may call it, and into the tables of the README.
 - The last admin cannot be deleted or demoted; the check is inside the statement (`lastAdminGuard`). Two
   methods leave it out on purpose, `SyncRole` and `ShutOut`, because there the provider's word wins. `SetupLink` helps
   afterwards.
+- `SetupLink` and the claim of a setup link count only admins who can sign in under the current settings
+  (`SignInWays`); the last-admin rule counts all of them. A new way to sign in belongs into `SignInWays`.
+- An invite for an admin is good only while its creator is an admin. The claim in `Register` decides
+  (`inviteHasItsCreator`), `usable` only looks.
 
 ## Tests
 

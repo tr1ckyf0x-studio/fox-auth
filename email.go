@@ -342,7 +342,7 @@ func (a *Auth) confirmRegistration(ctx context.Context, tokenHash []byte, now ti
 			Role: RoleUser, CreatedAt: now,
 		},
 		PasswordHash: p.PasswordHash,
-	}, p.InviteHash)
+	}, p.InviteHash, a.signInWays())
 	if errors.Is(err, ErrUsed) && !errors.Is(err, ErrOnRegister) { // used since the look
 		return errInviteGone
 	}

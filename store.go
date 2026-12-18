@@ -38,6 +38,15 @@ type takenError struct{ msg string }
 func (e takenError) Error() string        { return e.msg }
 func (e takenError) Is(target error) bool { return target == ErrTaken }
 
+// SignInWays are the ways in that the current settings offer. An admin who came by another one, before
+// the settings changed, is still an admin but cannot sign in. Somebody can sign in who has a password and
+// the login name that Identifier asks for, or an identity at the provider. A passkey does not
+// count: it works whatever the settings, but only while its device is at hand.
+type SignInWays struct {
+	Identifier Identifier // empty means ByUsername, as in Config
+	Issuer     string     // of the OIDC provider; empty: there is none
+}
+
 // Store keeps everything the library remembers. Package sqlite implements it.
 // Every lookup that finds nothing returns ErrNotFound.
 //
@@ -72,7 +81,10 @@ type Store interface {
 	Users(ctx context.Context) ([]User, error)
 	// DeleteUser also removes the user's sessions, passkeys, identities and tokens. The last admin is ErrLastAdmin.
 	DeleteUser(ctx context.Context, id string) error
+	// CountAdmins counts every admin, also those who cannot sign in now.
 	CountAdmins(ctx context.Context) (int, error)
+	// CountAbleAdmins counts the admins who can sign in by one of ways, see SignInWays.
+	CountAbleAdmins(ctx context.Context, ways SignInWays) (int, error)
 	// SetRole refuses to demote the last admin (ErrLastAdmin). The check and the change are one
 	// atomic step, so two admins demoting each other leave one.
 	SetRole(ctx context.Context, userID string, role Role) error
@@ -168,8 +180,11 @@ type Store interface {
 	RevokeInvite(ctx context.Context, id string) error
 	// Register creates the user, and with inviteHash spends that invite, in one transaction. The
 	// invite decides the role (u.Role is ignored then, unless u.FixedRole) and u.CreatedAt is the time of use.
-	// ErrUsed means the invite could not be spent (used, expired, unknown, or a setup link
-	// after an admin exists); ErrUsernameTaken, ErrEmailTaken and ErrIdentityTaken leave the invite unspent.
+	// An invite for an admin that somebody made (inv.CreatedBy) can be spent only while that person is
+	// an admin, or a removed admin could come back with it. This too is decided in the transaction.
+	// A setup link can be spent only while no admin can sign in by one of ways.
+	// ErrUsed means the invite could not be spent (one of these two, used, expired or unknown);
+	// ErrUsernameTaken, ErrEmailTaken and ErrIdentityTaken leave the invite unspent.
 	// A nil inviteHash registers without one.
-	Register(ctx context.Context, u NewUser, inviteHash []byte) (User, error)
+	Register(ctx context.Context, u NewUser, inviteHash []byte, ways SignInWays) (User, error)
 }

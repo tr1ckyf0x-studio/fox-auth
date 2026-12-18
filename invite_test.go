@@ -152,3 +152,79 @@ func TestRevokeInvite(t *testing.T) {
 		t.Errorf("list after use: %d %s %v", status, list, err)
 	}
 }
+
+// An admin who is removed must not come back with an invite they made while they were one.
+func TestAdminInviteNeedsItsCreatorToBeAnAdmin(t *testing.T) {
+	invite := func(t *testing.T, env *testEnv, by string, role foxauth.Role) string {
+		t.Helper()
+		_, link, err := env.Auth.CreateInvite(t.Context(), foxauth.User{ID: by}, foxauth.NewInvite{Role: role})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tokenOf(t, link)
+	}
+	for name, remove := range map[string]func(env *testEnv, id string) error{
+		"demoted":  func(env *testEnv, id string) error { return env.Store.SetRole(env.t.Context(), id, foxauth.RoleUser) },
+		"deleted":  func(env *testEnv, id string) error { return env.Store.DeleteUser(env.t.Context(), id) },
+		"shut out": func(env *testEnv, id string) error { return env.Store.ShutOut(env.t.Context(), id, true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestAuth(t, withMode(foxauth.InviteOnly))
+			env.AddUser("boss", foxauth.RoleAdmin)
+			id := env.AddUser("deputy", foxauth.RoleAdmin)
+			checked, raced := invite(t, env, id, foxauth.RoleAdmin), invite(t, env, id, foxauth.RoleAdmin)
+			forUser := invite(t, env, id, foxauth.RoleUser)
+			if status, body, _ := env.postJSON("/api/auth/invite/check", map[string]string{"token": checked}); status != http.StatusOK {
+				t.Fatalf("while the creator is an admin: %d %s", status, body)
+			}
+
+			// Removed between the look at the invite and the moment it is claimed.
+			env.Store.beforeRegister = func() {
+				if err := remove(env, id); err != nil {
+					t.Error(err)
+				}
+			}
+			status, body, _ := env.Register(reg(raced, "back"))
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+			env.Store.beforeRegister = nil
+
+			status, body, _ = env.postJSON("/api/auth/invite/check", map[string]string{"token": checked})
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+			status, body, _ = env.Register(reg(checked, "back"))
+			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+			if n := env.QueryInt(`SELECT COUNT(*) FROM auth_invites WHERE used_at <> 0`); n != 0 {
+				t.Errorf("%d invites spent", n)
+			}
+
+			if status, body, _ := env.Register(reg(forUser, "friend")); status != http.StatusCreated {
+				t.Errorf("an invite for a user: %d %s", status, body)
+			}
+		})
+	}
+}
+
+// The look must refuse before the password is hashed and before a letter goes out.
+func TestAdminInviteOfARemovedAdminByEmail(t *testing.T) {
+	env := newTestAuth(t, inviteByEmail)
+	env.AddUser("boss", foxauth.RoleAdmin)
+	id := env.AddUser("deputy", foxauth.RoleAdmin)
+	_, link, err := env.Auth.CreateInvite(t.Context(), foxauth.User{ID: id}, foxauth.NewInvite{Role: foxauth.RoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := tokenOf(t, link)
+	fields := map[string]string{"token": token, "email": "back@example.com", "password": goodPassword}
+	if status, body, _ := env.Register(fields); status != http.StatusAccepted {
+		t.Fatalf("answered %d %s", status, body)
+	}
+	letter := tokenOf(t, linkIn(t, env.Letter("back@example.com")))
+
+	if err := env.Store.SetRole(t.Context(), id, foxauth.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+	status, body, _ := env.confirm(letter)
+	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+	status, body, _ = env.Register(fields)
+	wantError(t, status, body, http.StatusNotFound, "invite_invalid")
+	env.wantNoLetters()
+}

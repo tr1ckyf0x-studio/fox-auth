@@ -574,7 +574,7 @@ func TestSetupLinkByEmail(t *testing.T) {
 			}
 
 			env, token = pending()
-			env.AddUser("admin", foxauth.RoleAdmin)
+			env.addAdmin(foxauth.NewUser{User: foxauth.User{Email: "admin@example.com"}, PasswordHash: goodHash()})
 			status, body, _ = env.confirm(token)
 			wantError(t, status, body, http.StatusNotFound, "invite_invalid")
 
