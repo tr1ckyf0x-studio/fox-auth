@@ -103,6 +103,10 @@ func TestTouchAtMostDaily(t *testing.T) {
 	if n := env.Store.touches.Load(); n != 1 {
 		t.Fatalf("%d writes after a day of use, want 1", n)
 	}
+	// The write must reach the store, not only be attempted: read the session back.
+	if got := env.QueryInt("SELECT last_seen FROM auth_sessions"); int64(got) != env.Clock.Now().Add(-time.Hour).Unix() {
+		t.Fatalf("last_seen = %d, want the time of the touching request", got)
+	}
 }
 
 func TestExpiredRowsAreRemoved(t *testing.T) {

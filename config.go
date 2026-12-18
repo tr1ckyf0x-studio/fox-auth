@@ -22,12 +22,14 @@ type Config struct {
 	// Zero means the default: 90 days, 7 days, 24 hours, 24 hours.
 	SessionTTL, InviteTTL, ResetTTL, ConfirmTTL time.Duration
 	TrustedProxies                              []netip.Prefix
-	ClientIPHeader                              string      // such as "CF-Connecting-IP"; believed only from TrustedProxies
-	OIDC                                        *OIDCConfig // nil: off
-	Mailer                                      Mailer      // nil: no letters
-	Links                                       Links       // front-end paths
-	Logger                                      *slog.Logger
-	Now                                         func() time.Time
+	// ClientIPHeader is such as "CF-Connecting-IP". It is believed only when the peer and every
+	// X-Forwarded-For hop are in TrustedProxies; an untrusted hop is the visitor's address and wins.
+	ClientIPHeader string
+	OIDC           *OIDCConfig // nil: off
+	Mailer         Mailer      // nil: no letters
+	Links          Links       // front-end paths
+	Logger         *slog.Logger
+	Now            func() time.Time
 }
 
 // Links are the front-end paths the library puts in letters and redirects to.

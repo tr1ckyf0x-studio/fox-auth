@@ -6,10 +6,17 @@ import (
 	"strings"
 )
 
-// clientIP is the visitor's address. The peer's own address is believed unless it is one
-// of TrustedProxies; only then are the headers a proxy sets believed, and X-Forwarded-For
-// is read from the right, because each proxy appends the address it saw and anything to
-// the left of the first untrusted one may have been written by the visitor.
+// clientIP is the visitor's address.
+//  1. A peer that is not in TrustedProxies is believed as it is; no header counts.
+//  2. Otherwise X-Forwarded-For is read from the right while the hops are trusted: each proxy
+//     appends the address it saw, so the first untrusted hop is the visitor, and whatever stands
+//     left of it may have been written by the visitor. ClientIPHeader is ignored then, because
+//     a visitor who reaches the inner proxy directly can send that header with any value.
+//  3. Only when every hop was trusted, or there is no X-Forwarded-For, is ClientIPHeader
+//     believed (if it is set and parses).
+//  4. Otherwise the leftmost trusted hop, or the peer. A malformed hop ends the walk at the last
+//     address read, and the header is not used.
+//
 // An invalid Addr means the peer's address could not be read.
 func (a *Auth) clientIP(r *http.Request) netip.Addr {
 	peer := parsePeer(r.RemoteAddr)
@@ -17,29 +24,24 @@ func (a *Auth) clientIP(r *http.Request) netip.Addr {
 		return peer
 	}
 
-	if name := a.cfg.ClientIPHeader; name != "" {
-		if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
-			if ip, err := netip.ParseAddr(v); err == nil {
-				return ip.Unmap()
+	client := peer
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+		hops := strings.Split(strings.Join(values, ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			ip, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				return client
 			}
-			return peer // a proxy wrote something unreadable: do not guess
+			client = ip.Unmap()
+			if !a.trusted(client) {
+				return client
+			}
 		}
 	}
 
-	values := r.Header.Values("X-Forwarded-For")
-	if len(values) == 0 {
-		return peer
-	}
-	hops := strings.Split(strings.Join(values, ","), ",")
-	client := peer
-	for i := len(hops) - 1; i >= 0; i-- {
-		ip, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
-		if err != nil {
-			return peer
-		}
-		client = ip.Unmap()
-		if !a.trusted(client) {
-			break
+	if name := a.cfg.ClientIPHeader; name != "" {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get(name))); err == nil {
+			return ip.Unmap()
 		}
 	}
 	return client
