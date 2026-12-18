@@ -22,9 +22,9 @@ import (
 
 const goodPassword = "correct horse battery"
 
-// goodHash is made once: Argon2 at full strength takes long enough to notice.
+// goodHash is the hash of goodPassword under the parameters newTestAuth uses.
 var goodHash = sync.OnceValue(func() string {
-	h, err := foxauth.HashPassword(goodPassword)
+	h, err := foxauth.CheapHash(goodPassword)
 	if err != nil {
 		panic(err)
 	}
@@ -149,7 +149,7 @@ func TestLoginSameAnswer(t *testing.T) {
 	var checks atomic.Int32
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) {
 		checks.Add(1)
-		return foxauth.VerifyPassword(hash, password)
+		return foxauth.CheapVerify(hash, password)
 	})
 
 	var want string
@@ -203,7 +203,7 @@ func TestLoginLimitPerAccount(t *testing.T) {
 			t.Fatalf("failure %d answered %d", i+1, status)
 		}
 	}
-	env.Auth.SetVerify(foxauth.VerifyPassword)
+	env.Auth.SetVerify(foxauth.CheapVerify)
 	status, body, h := env.PostLogin("vlad", goodPassword)
 	if status != http.StatusTooManyRequests || body != `{"error":"too_many_attempts"}`+"\n" {
 		t.Fatalf("right password after 10 failures: %d %q", status, body)
@@ -254,7 +254,7 @@ func TestLoginLimitPerAddress(t *testing.T) {
 	}
 
 	env.Clock.Advance(15 * time.Minute)
-	env.Auth.SetVerify(foxauth.VerifyPassword)
+	env.Auth.SetVerify(foxauth.CheapVerify)
 	if status, body, _ := env.PostLogin("vlad", goodPassword); status != http.StatusOK {
 		t.Fatalf("after 15 minutes: %d %s", status, body)
 	}
@@ -306,6 +306,7 @@ func TestLoginLimitHoldsInParallel(t *testing.T) {
 
 func TestLoginUpgradesOldHash(t *testing.T) {
 	env := newTestAuth(t, nil)
+	env.Auth.UseRealHashes()
 	// Parameters of an older release: a quarter of today's memory and one pass.
 	salt := []byte("0123456789abcdef")
 	key := argon2.IDKey([]byte(goodPassword), salt, 1, 16*1024, 1, 32)

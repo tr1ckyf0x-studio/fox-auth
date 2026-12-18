@@ -128,11 +128,6 @@ func TestRegistrationModes(t *testing.T) {
 			t.Fatalf("answered %d %s", status, body)
 		}
 	})
-	t.Run("open by email waits for letters", func(t *testing.T) {
-		env := newTestAuth(t, func(c *foxauth.Config) { c.Registration = foxauth.Open; c.Identifier = foxauth.ByEmail })
-		status, body, _ := env.Register(map[string]string{"email": "a@example.com", "password": goodPassword})
-		wantError(t, status, body, http.StatusNotImplemented, "not_implemented")
-	})
 }
 
 func TestRegisterInput(t *testing.T) {
@@ -167,7 +162,7 @@ func TestRegisterInput(t *testing.T) {
 }
 
 func TestRegisterStoresCleanedValues(t *testing.T) {
-	env := newTestAuth(t, withMode(foxauth.Open))
+	env := newTestAuth(t, func(c *foxauth.Config) { c.Registration = foxauth.Open; c.Mailer = nil })
 	status, body, _ := env.Register(map[string]string{
 		"username": " Fox ", "email": "Fox@Example.COM", "password": goodPassword, "display_name": "  Mr Fox  ",
 	})
@@ -333,7 +328,7 @@ func TestTakenUsernameKeepsInvite(t *testing.T) {
 }
 
 func TestTakenEmail(t *testing.T) {
-	env := newTestAuth(t, withMode(foxauth.Open))
+	env := newTestAuth(t, func(c *foxauth.Config) { c.Registration = foxauth.Open; c.Mailer = nil })
 	env.addUserWithHash("fox", "a@example.com", goodHash())
 	status, body, _ := env.Register(map[string]string{"username": "other", "email": "A@example.com", "password": goodPassword})
 	wantError(t, status, body, http.StatusConflict, "email_taken")
@@ -486,12 +481,33 @@ func TestRegisterLimitPerAddress(t *testing.T) {
 	}
 }
 
-func TestSuccessfulRegistrationsDoNotEatTheAllowance(t *testing.T) {
+func TestInvitedRegistrationsDoNotEatTheAllowance(t *testing.T) {
+	for _, mode := range []foxauth.Registration{foxauth.InviteOnly, foxauth.Open} {
+		t.Run(string(mode), func(t *testing.T) {
+			env := newTestAuth(t, withMode(mode))
+			for i := range 32 { // more than the limit: an office behind one address
+				_, token := env.newInvite(foxauth.NewInvite{})
+				if status, body, _ := env.Register(reg(token, fmt.Sprintf("user%02d", i))); status != http.StatusCreated {
+					t.Fatalf("registration %d: %d %s", i, status, body)
+				}
+			}
+		})
+	}
+}
+
+// Without an invite nothing else would stop one visitor from making accounts without end.
+func TestOpenRegistrationsCountAgainstTheAddress(t *testing.T) {
 	env := newTestAuth(t, withMode(foxauth.Open))
-	for i := range 32 { // more than the limit: an office behind one address
+	for i := range 30 {
 		if status, body, _ := env.Register(reg("", fmt.Sprintf("user%02d", i))); status != http.StatusCreated {
 			t.Fatalf("registration %d: %d %s", i, status, body)
 		}
+	}
+	status, body, _ := env.Register(reg("", "onemore"))
+	wantError(t, status, body, http.StatusTooManyRequests, "too_many_attempts")
+	env.Clock.Advance(15 * time.Minute)
+	if status, body, _ := env.Register(reg("", "onemore")); status != http.StatusCreated {
+		t.Fatalf("after the window: %d %s", status, body)
 	}
 }
 
@@ -570,7 +586,7 @@ func TestPasswordIsHashedOnlyForAValidInvite(t *testing.T) {
 	var hashes atomic.Int32
 	env.Auth.SetHash(func(p string) (string, error) {
 		hashes.Add(1)
-		return foxauth.HashPassword(p)
+		return foxauth.CheapHash(p)
 	})
 	if status, _, _ := env.Register(reg("nonsense", "fox")); status != http.StatusNotFound {
 		t.Fatalf("answered %d", status)

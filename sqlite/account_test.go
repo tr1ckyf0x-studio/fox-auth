@@ -95,7 +95,7 @@ func TestChangePasswordOnlyFromTheOldHash(t *testing.T) {
 	}
 }
 
-func TestChangePasswordEndsOutstandingResetLinks(t *testing.T) {
+func TestChangePasswordEndsOutstandingLinks(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
 	if _, err := s.CreateUser(ctx, newUser("u1", "fox", "")); err != nil {
@@ -109,8 +109,10 @@ func TestChangePasswordEndsOutstandingResetLinks(t *testing.T) {
 	if _, _, err := s.TakeToken(ctx, "reset", []byte("r"), t0); !errors.Is(err, foxauth.ErrUsed) {
 		t.Errorf("reset link survived: %v", err)
 	}
-	if _, _, err := s.TakeToken(ctx, "confirm", []byte("c"), t0); err != nil {
-		t.Errorf("another kind was removed: %v", err)
+	// A change of address asked for with the old password must not outlive it either: whoever
+	// knew that password would move the account to their own mailbox.
+	if _, _, err := s.TakeToken(ctx, "confirm", []byte("c"), t0); !errors.Is(err, foxauth.ErrUsed) {
+		t.Errorf("pending change of address survived: %v", err)
 	}
 }
 

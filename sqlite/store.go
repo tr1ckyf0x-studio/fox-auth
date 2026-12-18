@@ -218,8 +218,8 @@ func (s *Store) ChangePassword(ctx context.Context, userID, oldHash, newHash, ke
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?`, userID, keepSessionID); err != nil {
 		return fmt.Errorf("foxauth/sqlite: end sessions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind = 'reset'`, userID); err != nil {
-		return fmt.Errorf("foxauth/sqlite: end reset links: %w", err)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND kind IN ('reset', 'confirm')`, userID); err != nil {
+		return fmt.Errorf("foxauth/sqlite: end outstanding links: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("foxauth/sqlite: change password: %w", err)

@@ -67,31 +67,36 @@ func checkPolicy(password string) error {
 	return nil
 }
 
-// hashPassword returns the PHC string of an Argon2id hash. The password is
-// NFC-normalised first, so the same text typed on another device matches.
-func hashPassword(password string) (string, error) {
-	salt := make([]byte, saltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("foxauth: read random salt: %w", err)
-	}
-	defer acquireHashSlot()()
-	key := argon2.IDKey([]byte(norm.NFC.String(password)), salt, argonTime, argonMemory, argonThreads, keyLen)
-	enc := base64.RawStdEncoding
-	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, argonMemory, argonTime, argonThreads, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
-}
-
+// argonParams says how much work a hash costs.
 type argonParams struct {
 	memory, time uint32
 	threads      uint8
 }
 
-// verifyPassword checks the password against a PHC string, whoever made it.
+// currentArgon is what every new hash is made with. A service cannot change it: a weak choice
+// would not show until the database leaks.
+func currentArgon() argonParams { return argonParams{argonMemory, argonTime, argonThreads} }
+
+// hash returns the PHC string of an Argon2id hash. The password is
+// NFC-normalised first, so the same text typed on another device matches.
+func (p argonParams) hash(password string) (string, error) {
+	salt := make([]byte, saltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", fmt.Errorf("foxauth: read random salt: %w", err)
+	}
+	defer acquireHashSlot()()
+	key := argon2.IDKey([]byte(norm.NFC.String(password)), salt, p.time, p.memory, p.threads, keyLen)
+	enc := base64.RawStdEncoding
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, p.memory, p.time, p.threads, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
+}
+
+// verify checks the password against a PHC string, whoever made it.
 // outdated is true when the hash uses weaker or different parameters than
-// hashPassword does now, so the caller can rehash after a successful sign-in.
+// p, so the caller can rehash after a successful sign-in.
 // The error is non-nil only for a hash that cannot be read; it never contains
 // the hash or the password.
-func verifyPassword(hash, password string) (ok, outdated bool, err error) {
+func (p argonParams) verify(hash, password string) (ok, outdated bool, err error) {
 	params, salt, want, err := parseHash(hash)
 	if err != nil {
 		return false, false, err
@@ -101,8 +106,7 @@ func verifyPassword(hash, password string) (ok, outdated bool, err error) {
 	if subtle.ConstantTimeCompare(got, want) != 1 {
 		return false, false, nil
 	}
-	current := params == argonParams{argonMemory, argonTime, argonThreads} && len(want) == keyLen
-	return true, !current, nil
+	return true, params != p || len(want) != keyLen, nil
 }
 
 var errBadHash = errors.New("foxauth: unreadable password hash")

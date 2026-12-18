@@ -258,7 +258,7 @@ func TestResetHashesBeforeTakingTheToken(t *testing.T) {
 	if status, _, _ := env.resetPassword(token, newPassword); status != http.StatusInternalServerError {
 		t.Fatalf("answered %d", status)
 	}
-	env.Auth.SetHash(foxauth.HashPassword)
+	env.Auth.SetHash(foxauth.CheapHash)
 	if status, body, _ := env.resetPassword(token, newPassword); status != http.StatusNoContent {
 		t.Fatalf("a failed hash burned the link: %d %s", status, body)
 	}
@@ -454,7 +454,7 @@ func TestResetDuringPasswordChangeIsNotUndone(t *testing.T) {
 				t.Errorf("reset answered %d %s", status, body)
 			}
 		}
-		return foxauth.HashPassword(p)
+		return foxauth.CheapHash(p)
 	})
 
 	status, body, _ := attacker.changePassword(goodPassword, "the loop password")
@@ -475,7 +475,7 @@ func TestResetDuringSignInLeavesNoSession(t *testing.T) {
 	id := env.AddPasswordUser("fox", "")
 	once := false
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) {
-		ok, outdated, err := foxauth.VerifyPassword(hash, password)
+		ok, outdated, err := foxauth.CheapVerify(hash, password)
 		if !once {
 			once = true
 			token := env.resetToken(id)
@@ -502,7 +502,7 @@ func TestResetDuringSignInWithOutdatedHash(t *testing.T) {
 	id := env.addUserWithHash("fox", "", goodHash())
 	once := false
 	env.Auth.SetVerify(func(hash, password string) (bool, bool, error) {
-		ok, _, err := foxauth.VerifyPassword(hash, password)
+		ok, _, err := foxauth.CheapVerify(hash, password)
 		if !once {
 			once = true
 			token := env.resetToken(id)

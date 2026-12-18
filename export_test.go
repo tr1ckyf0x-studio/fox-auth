@@ -2,6 +2,8 @@ package foxauth
 
 import (
 	"context"
+	"crypto/x509"
+	"net"
 	"net/http"
 	"net/netip"
 	"time"
@@ -23,8 +25,8 @@ var (
 	NormalizeUsername = normalizeUsername
 	NormalizeEmail    = normalizeEmail
 	CheckPolicy       = checkPolicy
-	HashPassword      = hashPassword
-	VerifyPassword    = verifyPassword
+	HashPassword      = currentArgon().hash
+	VerifyPassword    = currentArgon().verify
 )
 
 func StartSession(a *Auth, w http.ResponseWriter, r *http.Request, userID string) error {
@@ -64,3 +66,31 @@ func (a *Auth) Fail(w http.ResponseWriter, r *http.Request, what string, err err
 
 // SetHash replaces the password hashing, to count how often it runs.
 func (a *Auth) SetHash(f func(password string) (string, error)) { a.hash = f }
+
+func (a *Auth) Hash(password string) (string, error) { return a.hash(password) }
+func (a *Auth) Verify(hash, password string) (ok, outdated bool, err error) {
+	return a.verify(hash, password)
+}
+func (a *Auth) DummyHash() string { return a.dummyHash() }
+
+// cheapArgon makes hashing take microseconds. Only tests can ask for it.
+var cheapArgon = argonParams{memory: 64, time: 1, threads: 1}
+
+var (
+	CheapHash   = cheapArgon.hash
+	CheapVerify = cheapArgon.verify
+)
+
+// UseCheapHashes is what newTestAuth does; UseRealHashes takes it back for tests of the
+// hashing itself.
+func (a *Auth) UseCheapHashes() { a.useArgon(cheapArgon) }
+func (a *Auth) UseRealHashes()  { a.useArgon(currentArgon()) }
+
+// RouteSMTP sends the connections of a mailer made by NewSMTPMailer to addr and trusts roots.
+func RouteSMTP(m Mailer, addr string, roots *x509.CertPool) {
+	s := m.(*smtpMailer)
+	s.tls.RootCAs = roots
+	s.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}
+}

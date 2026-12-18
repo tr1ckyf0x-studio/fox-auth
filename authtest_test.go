@@ -80,6 +80,9 @@ func newTestAuthWith(t *testing.T, tweak func(*foxauth.Config), opts sqlite.Opti
 		t.Fatal(err)
 	}
 
+	t.Cleanup(env.Auth.Wait)  // letters under way use the database, which closes after this
+	env.Auth.UseCheapHashes() // at full strength the suite would spend its time in Argon2
+
 	env.Server = httptest.NewServer(env.Auth.Middleware(env.Mux))
 	t.Cleanup(env.Server.Close)
 	jar, err := cookiejar.New(nil)
@@ -178,16 +181,52 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// recordingMailer remembers the letters. onSend, if set before the first request, runs first;
+// its error is the answer and then the letter is not recorded.
 type recordingMailer struct {
+	onSend func(ctx context.Context, msg foxauth.Message) error
+
 	mu   sync.Mutex
 	sent []foxauth.Message
 }
 
-func (m *recordingMailer) Send(_ context.Context, msg foxauth.Message) error {
+func (m *recordingMailer) Send(ctx context.Context, msg foxauth.Message) error {
+	if m.onSend != nil {
+		if err := m.onSend(ctx, msg); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sent = append(m.sent, msg)
 	return nil
+}
+
+// Letters waits for the letters under way and returns those sent since the last call.
+func (e *testEnv) Letters() []foxauth.Message {
+	e.Auth.Wait()
+	e.Mailer.mu.Lock()
+	defer e.Mailer.mu.Unlock()
+	sent := e.Mailer.sent
+	e.Mailer.sent = nil
+	return sent
+}
+
+// Letter is Letters for a test that expects exactly one, to the given address.
+func (e *testEnv) Letter(to string) foxauth.Message {
+	e.t.Helper()
+	sent := e.Letters()
+	if len(sent) != 1 || sent[0].To != to {
+		e.t.Fatalf("letters = %+v, want one to %s", sent, to)
+	}
+	return sent[0]
+}
+
+func (e *testEnv) wantNoLetters() {
+	e.t.Helper()
+	if sent := e.Letters(); len(sent) != 0 {
+		e.t.Fatalf("unexpected letters: %+v", sent)
+	}
 }
 
 // countingStore counts the calls tests care about and can be told to fail.

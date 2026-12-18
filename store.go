@@ -41,8 +41,9 @@ type Store interface {
 	// PasswordHash is empty for an account without a password.
 	PasswordHash(ctx context.Context, userID string) (string, error)
 	// ChangePassword replaces the hash, ends the user's sessions except keepSessionID and removes
-	// the user's outstanding reset links, in one transaction: a new password that left an old
-	// session or link alive would be half a change. An empty keepSessionID ends every session.
+	// the user's outstanding reset and confirmation links, in one transaction: a new password that
+	// left an old session or link alive would be half a change. A pending change of address counts
+	// too: somebody who knew the old password may have asked for it. An empty keepSessionID ends every session.
 	// A non-empty oldHash makes the change conditional: it applies only while oldHash is still
 	// the stored hash, otherwise nothing changes and the answer is ErrNotFound (as it is for an
 	// unknown user). An empty oldHash is unconditional, for a reset.
@@ -68,6 +69,27 @@ type Store interface {
 	// TakeToken spends a token. It is one DELETE ... RETURNING, so two simultaneous uses cannot
 	// both win. A token that is unknown, spent or expired at now is ErrUsed.
 	TakeToken(ctx context.Context, kind string, hash []byte, now time.Time) (userID string, data []byte, err error)
+
+	// CreateEmailToken stores a confirm token with which userID's address becomes email, in place of
+	// the user's older confirm tokens. Like CreatePasswordSession it applies only while
+	// passwordHash, the hash that was verified, is still the stored one; otherwise ErrNotFound.
+	CreateEmailToken(ctx context.Context, hash []byte, userID, passwordHash, email string, expires time.Time) error
+	// CreateResetTokenByEmail stores a reset token for the account with that address, in place of
+	// its older ones, if the address is confirmed and the account has a password; otherwise it is
+	// ErrNotFound. Finding the account and storing the token is one atomic step, so a link can
+	// never be made for an address the account has just given up.
+	CreateResetTokenByEmail(ctx context.Context, hash []byte, email string, expires time.Time) error
+	// ConfirmEmail spends a token made by CreateEmailToken and gives the account its address, as
+	// confirmed, in one transaction. If the address differs from the old one, the account's reset
+	// tokens are removed too: they went to the old address. ErrUsed means the token is unknown,
+	// spent, expired or not an account's (a registration that waits, see TakeToken); ErrEmailTaken
+	// changes nothing.
+	ConfirmEmail(ctx context.Context, hash []byte, now time.Time) error
+	// SetEmail changes the address at once, without a confirmation; an empty one clears it. The new
+	// address is unconfirmed, the same address keeps its state. It removes the account's confirm
+	// tokens, and its reset tokens as ConfirmEmail does. It applies only while passwordHash is
+	// the stored hash (otherwise ErrNotFound); ErrEmailTaken changes nothing.
+	SetEmail(ctx context.Context, userID, passwordHash, email string) error
 
 	// CreateSession stores s for userID under the SHA-256 of its token.
 	CreateSession(ctx context.Context, userID string, s Session, tokenHash []byte) error

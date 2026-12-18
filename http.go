@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -58,6 +57,7 @@ func (a *Auth) registerRoutes() {
 	a.registerRegistrationRoutes()
 	a.registerInviteRoutes()
 	a.registerAccountRoutes()
+	a.registerEmailRoutes()
 	a.registerAdminRoutes()
 }
 
@@ -183,17 +183,6 @@ func (a *Auth) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newAPIUser(u))
 }
 
-// dummyHash is checked when there is no password to check, so that an unknown account costs the
-// same time as a known one. It is made on first use: hashing takes a moment and most programs
-// that import the library never get a failed sign-in.
-var dummyHash = sync.OnceValue(func() string {
-	h, err := hashPassword("foxauth: nobody has this password")
-	if err != nil {
-		panic(err) // only when the system has no randomness
-	}
-	return h
-})
-
 func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Login, Password string }
 	if !readJSON(w, r, &req) {
@@ -220,7 +209,7 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Without a user or a password the check still runs, against a hash nobody can match.
 	unknown := hash == ""
 	if unknown {
-		hash = dummyHash()
+		hash = a.dummyHash()
 	}
 	match, outdated, err := a.verify(hash, req.Password)
 	if err != nil {
@@ -343,7 +332,7 @@ func (a *Auth) userForLogin(r *http.Request, login string) (User, string, error)
 // returns the hash that is stored now. The sign-in has succeeded whatever else happens here, so
 // other failures are only logged and leave the old hash in place.
 func (a *Auth) upgradeHash(r *http.Request, userID, old, password string) (current string, replaced bool) {
-	hash, err := hashPassword(password)
+	hash, err := a.hash(password)
 	if err == nil {
 		err = a.store.ReplacePasswordHash(r.Context(), userID, old, hash)
 	}

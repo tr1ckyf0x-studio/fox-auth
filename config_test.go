@@ -81,15 +81,15 @@ func TestNewDefaults(t *testing.T) {
 			t.Errorf("%s = %v, want %v", name, pair[0], pair[1])
 		}
 	}
-	wantLinks := foxauth.Links{Invite: "/invite", Setup: "/setup", Reset: "/reset", Confirm: "/confirm", AfterLogin: "/", LoginError: "/login"}
+	wantLinks := foxauth.Links{Invite: "/invite", Setup: "/setup", Reset: "/reset", Confirm: "/confirm", AfterLogin: "/", Login: "/login"}
 	if got.Links != wantLinks {
 		t.Errorf("Links = %+v, want %+v", got.Links, wantLinks)
 	}
 	if got.OIDC.GroupsClaim != "groups" || strings.Join(got.OIDC.Scopes, " ") != "openid profile email" {
 		t.Errorf("OIDC = %+v", got.OIDC)
 	}
-	if got.Logger == nil || got.Now == nil {
-		t.Error("Logger and Now must be filled in")
+	if got.Logger == nil || got.Now == nil || got.MailText == nil {
+		t.Error("Logger, Now and MailText must be filled in")
 	}
 	if cfg.OIDC.GroupsClaim != "" {
 		t.Error("New changed the caller's OIDCConfig")

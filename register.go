@@ -22,11 +22,6 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	// Open sign-up by email needs the confirmation letter, which comes with the mailer (task 7).
-	if a.cfg.Registration == Open && a.cfg.Identifier == ByEmail {
-		writeError(w, http.StatusNotImplemented, "not_implemented")
-		return
-	}
 
 	key := addressKey(a.clientIP(r))
 	if !a.takeInviteAttempt(w, key) {
@@ -74,6 +69,24 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nu.PasswordHash = hash
+
+	// An invite or a setup link is permission enough; without one the address has to be confirmed
+	// before there is an account. The attempt stays counted, or letters could be sent without end.
+	if req.Token == "" && a.opensByEmail() {
+		if err := a.askToConfirmRegistration(r.Context(), nu); err != nil {
+			fail("put registration aside", err)
+			return
+		}
+		writeStatus(w, http.StatusAccepted, "confirm_email")
+		return
+	}
+
+	// With a mailer an account gets its address only once that is confirmed, except where the
+	// address is the login name and the account could not be used without it.
+	email := nu.Email
+	if a.cfg.Mailer != nil && a.cfg.Identifier == ByUsername {
+		nu.Email = ""
+	}
 	nu.ID, nu.CreatedAt, nu.Role = newID(), a.cfg.Now(), RoleUser
 
 	user, err := a.store.Register(r.Context(), nu, inviteHash)
@@ -103,8 +116,17 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err := a.endCurrentSession(r); err != nil {
 		a.cfg.Logger.ErrorContext(r.Context(), "foxauth: end old session", "error", err)
 	}
-	// A registration is no guess at a token.
-	a.byInvite.giveBack(key)
+	if email != "" && a.cfg.Mailer != nil {
+		// The account exists whatever happens here, and the person can ask for the letter again.
+		if err := a.askToConfirm(r.Context(), user.ID, hash, email); err != nil {
+			a.cfg.Logger.ErrorContext(r.Context(), "foxauth: confirm email after registration", "user", user.ID, "error", err)
+		}
+	}
+	// A good invite was no guess. Without one the attempt stays counted: nothing else would stop
+	// one visitor from making accounts without end.
+	if req.Token != "" {
+		a.byInvite.giveBack(key)
+	}
 	writeJSON(w, http.StatusCreated, newAPIUser(user))
 }
 
@@ -144,7 +166,7 @@ func (a *Auth) newRegistrant(w http.ResponseWriter, username, email, displayName
 			writeError(w, http.StatusBadRequest, "invalid_username")
 			return NewUser{}, false
 		}
-		// An email is optional here, and unconfirmed: nobody has shown they own it.
+		// An email is optional here.
 		if email != "" {
 			if u.Email, err = normalizeEmail(email); err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_email")

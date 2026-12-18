@@ -50,6 +50,25 @@ func TestHashFormat(t *testing.T) {
 	}
 }
 
+// The other tests hash cheaply; what New gives a service must stay at full strength.
+func TestNewHashesAtFullStrength(t *testing.T) {
+	a, err := foxauth.New(t.Context(), foxauth.Config{PublicURL: "https://example.com"}, stubStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const full = "$argon2id$v=19$m=65536,t=3,p=4$"
+	h, err := a.Hash(goodPassword)
+	if err != nil || !strings.HasPrefix(h, full) {
+		t.Errorf("hash = %.40s, %v", h, err)
+	}
+	if ok, outdated, err := a.Verify(h, goodPassword); !ok || outdated || err != nil {
+		t.Errorf("verify: ok=%v outdated=%v err=%v", ok, outdated, err)
+	}
+	if h := a.DummyHash(); !strings.HasPrefix(h, full) {
+		t.Errorf("dummy hash = %.40s", h)
+	}
+}
+
 // phc builds a hash the way another service would.
 func phc(t *testing.T, password string, m, tm uint32, p uint8) string {
 	t.Helper()

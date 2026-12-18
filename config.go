@@ -1,6 +1,7 @@
 package foxauth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,14 +28,18 @@ type Config struct {
 	ClientIPHeader string
 	OIDC           *OIDCConfig // nil: off
 	Mailer         Mailer      // nil: no letters
-	Links          Links       // front-end paths
-	Logger         *slog.Logger
-	Now            func() time.Time
+	// MailText writes the letters, for a service that wants its own words or language. The link is
+	// the one thing a letter must contain. nil means short plain English.
+	MailText func(kind MailKind, link string) (subject, text string)
+	Links    Links // front-end paths
+	Logger   *slog.Logger
+	Now      func() time.Time
 }
 
 // Links are the front-end paths the library puts in letters and redirects to.
-// A secret is appended as "#token=...".
-type Links struct{ Invite, Setup, Reset, Confirm, AfterLogin, LoginError string }
+// A secret is appended as "#token=...". Login is the sign-in page: the letter to somebody who is
+// already registered leads there.
+type Links struct{ Invite, Setup, Reset, Confirm, AfterLogin, Login string }
 
 // OIDCConfig is one external identity provider.
 type OIDCConfig struct {
@@ -43,8 +48,11 @@ type OIDCConfig struct {
 	GroupsClaim, RequiredGroup, AdminGroup string   // GroupsClaim defaults to "groups"
 }
 
+// Message is one letter, in plain text.
 type Message struct{ To, Subject, Text string }
 
+// Mailer sends letters, see NewSMTPMailer. Send runs in a goroutine of its own, possibly several
+// at once, and must respect ctx. A letter carries a secret link, so keep it out of logs.
 type Mailer interface {
 	Send(ctx context.Context, m Message) error
 }
@@ -66,10 +74,21 @@ type Auth struct {
 	byInvite *limiter
 	// byReset limits guesses at password reset tokens per address.
 	byReset *limiter
-	// verify is verifyPassword; tests replace it to count password checks.
+	// byForgot limits requests for a reset letter per address.
+	byForgot *limiter
+	// byConfirm limits guesses at confirmation tokens per address.
+	byConfirm *limiter
+	// byMail limits the letters to one email address, over all kinds.
+	byMail *limiter
+	// letters counts what inBackground has started, see Wait.
+	letters sync.WaitGroup
+	// verify and hash check and make password hashes, see useArgon; tests replace them to count the calls.
 	verify func(hash, password string) (ok, outdated bool, err error)
-	// hash is hashPassword; tests replace it to count hashes.
-	hash func(password string) (string, error)
+	hash   func(password string) (string, error)
+	// dummyHash is checked when there is no password to check, so that an unknown account costs
+	// the same time as a known one. It is made on first use: hashing takes a moment and most
+	// programs that import the library never get a failed sign-in.
+	dummyHash func() string
 }
 
 // New checks cfg, fills in the defaults and returns the Auth.
@@ -95,11 +114,26 @@ func New(ctx context.Context, cfg Config, store Store) (*Auth, error) {
 		byAddress: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byInvite:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
 		byReset:   newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
-		verify:    verifyPassword,
-		hash:      hashPassword,
+		byForgot:  newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
+		byConfirm: newLimiter(cfg.Now, maxAddressAttempts, attemptWindow),
+		byMail:    newLimiter(cfg.Now, maxLettersPerHour, time.Hour),
 	}
+	a.useArgon(currentArgon())
 	a.registerRoutes()
 	return a, nil
+}
+
+// useArgon sets how passwords are hashed. New calls it with currentArgon; only tests call it
+// with anything else.
+func (a *Auth) useArgon(p argonParams) {
+	a.hash, a.verify = p.hash, p.verify
+	a.dummyHash = sync.OnceValue(func() string {
+		h, err := p.hash("foxauth: nobody has this password")
+		if err != nil {
+			panic(err) // only when the system has no randomness
+		}
+		return h
+	})
 }
 
 // normalize works on its own copy of the config, so the caller's value is never changed.
@@ -157,8 +191,12 @@ func (c *Config) normalize() error {
 	defaultString(&c.Links.Reset, "/reset")
 	defaultString(&c.Links.Confirm, "/confirm")
 	defaultString(&c.Links.AfterLogin, "/")
-	defaultString(&c.Links.LoginError, "/login")
+	defaultString(&c.Links.Login, "/login")
 
+	if c.MailText == nil {
+		_, host, _ := strings.Cut(c.PublicURL, "://")
+		c.MailText = defaultMailText(cmp.Or(c.SiteName, host), c.ResetTTL, c.ConfirmTTL)
+	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}

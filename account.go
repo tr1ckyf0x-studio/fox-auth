@@ -86,6 +86,43 @@ func (a *Auth) loginOf(u User) string {
 	return u.Username
 }
 
+// checkOwnPassword checks the password of the signed-in user before a change that a session alone
+// must not allow. It returns the hash that matched, so the change can be made conditional on it.
+// When it returns false it has answered.
+func (a *Auth) checkOwnPassword(w http.ResponseWriter, r *http.Request, user User, password string) (hash string, ok bool) {
+	hash, err := a.store.PasswordHash(r.Context(), user.ID)
+	switch {
+	case errors.Is(err, ErrNotFound): // deleted just now
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return "", false
+	case err != nil:
+		a.fail(w, r, "read password hash", err)
+		return "", false
+	case hash == "":
+		writeError(w, http.StatusConflict, "no_password")
+		return "", false
+	}
+
+	// The same count as at sign-in: a stolen session must not make guessing the password easier.
+	key := "account:" + a.accountKey(a.loginOf(user))
+	if ok, retry := a.byAccount.take(key); !ok {
+		tooManyAttempts(w, retry)
+		return "", false
+	}
+	match, _, err := a.verify(hash, password)
+	if err != nil {
+		a.byAccount.giveBack(key) // an unreadable hash is a fault of ours, not a guess
+		a.fail(w, r, "check current password", err)
+		return "", false
+	}
+	if !match {
+		writeError(w, http.StatusForbidden, "wrong_password")
+		return "", false
+	}
+	a.byAccount.reset(key)
+	return hash, true
+}
+
 func (a *Auth) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Current, New string }
 	if !readJSON(w, r, &req) {
@@ -98,37 +135,10 @@ func (a *Auth) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	user, _ := UserFrom(r.Context())
 	current, _ := sessionFrom(r.Context())
 
-	hash, err := a.store.PasswordHash(r.Context(), user.ID)
-	switch {
-	case errors.Is(err, ErrNotFound): // deleted just now
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	case err != nil:
-		a.fail(w, r, "read password hash", err)
-		return
-	case hash == "":
-		writeError(w, http.StatusConflict, "no_password")
+	hash, ok := a.checkOwnPassword(w, r, user, req.Current)
+	if !ok {
 		return
 	}
-
-	// The same count as at sign-in: a stolen session must not make guessing the password easier.
-	key := "account:" + a.accountKey(a.loginOf(user))
-	if ok, retry := a.byAccount.take(key); !ok {
-		tooManyAttempts(w, retry)
-		return
-	}
-	match, _, err := a.verify(hash, req.Current)
-	if err != nil {
-		a.byAccount.giveBack(key) // an unreadable hash is a fault of ours, not a guess
-		a.fail(w, r, "check current password", err)
-		return
-	}
-	if !match {
-		writeError(w, http.StatusForbidden, "wrong_password")
-		return
-	}
-	a.byAccount.reset(key)
-
 	newHash, err := a.hash(req.New)
 	if err != nil {
 		a.fail(w, r, "hash password", err)
